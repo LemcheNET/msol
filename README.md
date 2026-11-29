@@ -203,6 +203,63 @@ Edge can't run it. Turn it off with `MSOL_LINKS=off` in
 `~/.config/msol/msol.conf`. Edge loads it when it starts, so close all apps
 once after updating msol.
 
+## Opening files from this computer
+
+Word, Excel and PowerPoint for the web only edit files stored in OneDrive or
+SharePoint. To edit a file on this computer, right-click it in the file manager
+and choose **Open with → Microsoft 365 for the web**, or run
+`msol open <file>`. msol asks what to do:
+
+- **Upload and open** (only with automatic upload, see below): msol puts a copy
+  in the `msol uploads` folder in your OneDrive and opens it in the right app.
+  If a file with that name is already there, the copy gets a new name; nothing
+  in OneDrive is overwritten.
+- **Upload it myself / Open OneDrive to upload**: msol opens the OneDrive window
+  and shows the file in the file manager. Drag it into OneDrive, then click it
+  there to open it. This needs no setup.
+- **Open on this computer**: the file's usual app, such as LibreOffice.
+
+You always edit the **copy in OneDrive**; the file on this computer doesn't
+change. Download it from OneDrive to bring your changes back. msol doesn't make
+itself the default app for these files, so double-clicking still opens your
+usual app. Each choice is logged as `OPEN-FILE`, with the file name.
+
+Types: `.docx .doc .docm .odt`, `.xlsx .xls .xlsm .xlsb .ods`,
+`.pptx .ppt .pptm .ppsx .odp`.
+
+### Automatic upload (optional)
+
+msol uploads through Microsoft Graph, which needs an app registration in
+Microsoft Entra ID. The sign-in cookies of the app windows can't be used for
+this. To set one up:
+
+1. In the [Entra admin centre](https://entra.microsoft.com) go to
+   **App registrations → New registration**. Pick who can use it: your
+   organisation only (then set `MSOL_GRAPH_TENANT` to your tenant ID), or any
+   organisation *and personal Microsoft accounts* (the default `common` works).
+2. Under **Authentication → Add a platform → Mobile and desktop applications**,
+   add the redirect URI `http://localhost`, and set
+   **Allow public client flows** to *Yes*. No client secret is needed.
+3. Under **API permissions**, add the delegated Microsoft Graph permission
+   `Files.ReadWrite` (`offline_access` is requested automatically).
+4. Put the **Application (client) ID** in `~/.config/msol/msol.conf`:
+
+   ```bash
+   MSOL_GRAPH_CLIENT_ID=00000000-0000-0000-0000-000000000000
+   # MSOL_GRAPH_TENANT=organizations   # common (default) | organizations | consumers | <tenant id>
+   # MSOL_UPLOAD_FOLDER="Documents/From my laptop"
+   ```
+
+The first upload opens Microsoft's consent page in an msol window, where you are
+usually already signed in. Accept it once. msol keeps the refresh token in
+`~/.local/share/msol/graph/token.json`, readable only by you. Some work tenants
+don't let users consent to apps themselves; then an admin must grant consent
+for the registration, or you keep uploading by hand.
+
+`msol onedrive status` shows whether automatic upload is set up and connected.
+`msol onedrive disconnect` deletes the token. Signing out in the launcher and
+`msol uninstall --all` delete it too.
+
 ## Event log (for testing)
 
 While you test, msol writes down what happens, so you don't have to. The
@@ -218,6 +275,8 @@ lines), `msol log 200`, or follow it live with `msol log -f`.
 | `SIGNIN-WEB` | The web "stay signed in" cookie: name, when it was created, when it expires. A new creation time means you signed in again |
 | `SIGNIN-EDGE` | The account the Edge profile is signed in to |
 | `ACCOUNT-CACHE` | Whether Edge's account cache (`~/.cache/Microsoft/Edge/IdentityCache`) holds an account |
+| `OPEN-FILE` | A file from this computer was opened through `msol open`, and how: uploaded by msol, uploaded by hand, or opened locally |
+| `ONEDRIVE` | msol was connected to OneDrive for automatic upload |
 | `NOTE` | Your own note |
 
 Add a note before each test case:
@@ -241,6 +300,8 @@ it unloads when it stops. To turn logging off, put `MSOL_LOGGING=off` in
 | `msol install` | (Re)create the menu entries from `apps.conf` |
 | `msol gui` | Open the Microsoft 365 Launcher |
 | `msol open-url <url>` | Open any https link as a window of its own |
+| `msol open <file>` | Edit a file from this computer in Word, Excel or PowerPoint for the web, through a copy in OneDrive (see [Opening files from this computer](#opening-files-from-this-computer)) |
+| `msol onedrive status\|disconnect` | Show or remove the connection for automatic upload |
 | `msol launch <id>` | Open one app, e.g. `msol launch excel` |
 | `msol signin-edge` | Open Edge's own account sign-in page in a small window (the wizard uses this) |
 | `msol signin [url]` | Open a sign-in window in the shared profile (`--browser` for a full browser window) |
