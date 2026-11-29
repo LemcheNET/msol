@@ -49,6 +49,9 @@ contents:
   - src: ./msol-native-host.py
     dst: /usr/lib/msol/msol-native-host.py
     file_info: {mode: 0755}
+  - src: ./msol-open.py
+    dst: /usr/lib/msol/msol-open.py
+    file_info: {mode: 0755}
   - src: ./msol-watch.py
     dst: /usr/lib/msol/msol-watch.py
     file_info: {mode: 0644}

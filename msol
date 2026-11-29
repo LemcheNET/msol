@@ -33,6 +33,13 @@ MSOL_EXTRA_FLAGS=()                      # extra Edge flags, e.g. (--enable-feat
 # full resolution instead of being stretched (blurry). Set a number to force one.
 MSOL_SCALE="${MSOL_SCALE:-auto}"
 MSOL_DESKTOP_DIR="${MSOL_DESKTOP_DIR:-$HOME/.local/share/applications}"
+# `msol open <file>`: a local Office file goes to OneDrive first (see msol-open.py).
+# With a Microsoft Graph client id msol uploads it itself; without one you drag it
+# into the OneDrive window. Tenant: common | organizations | consumers | <tenant id>.
+MSOL_GRAPH_CLIENT_ID="${MSOL_GRAPH_CLIENT_ID:-}"
+MSOL_GRAPH_TENANT="${MSOL_GRAPH_TENANT:-common}"
+MSOL_UPLOAD_FOLDER="${MSOL_UPLOAD_FOLDER:-msol uploads}"   # OneDrive folder for uploaded copies
+MSOL_GRAPH_TOKEN_FILE="${MSOL_GRAPH_TOKEN_FILE:-$HOME/.local/share/msol/graph/token.json}"
 CONF="${XDG_CONFIG_HOME:-$HOME/.config}/msol/msol.conf"
 # shellcheck source=/dev/null
 [[ -f "$CONF" ]] && source "$CONF"
@@ -333,6 +340,34 @@ cmd_open_url() { # open any https link in a window of its own (used by the helpe
   edge --app="$url"
 }
 
+# Office files that `msol open` takes (the "Open with" entry lists these types).
+OPEN_MIME_TYPES="application/vnd.openxmlformats-officedocument.wordprocessingml.document;\
+application/msword;application/vnd.ms-word.document.macroEnabled.12;\
+application/vnd.oasis.opendocument.text;\
+application/vnd.openxmlformats-officedocument.spreadsheetml.sheet;\
+application/vnd.ms-excel;application/vnd.ms-excel.sheet.macroEnabled.12;\
+application/vnd.ms-excel.sheet.binary.macroEnabled.12;\
+application/vnd.oasis.opendocument.spreadsheet;\
+application/vnd.openxmlformats-officedocument.presentationml.presentation;\
+application/vnd.ms-powerpoint;application/vnd.ms-powerpoint.presentation.macroEnabled.12;\
+application/vnd.openxmlformats-officedocument.presentationml.slideshow;\
+application/vnd.oasis.opendocument.presentation;"
+
+open_env() { # what msol-open.py reads (msol.conf may have set these)
+  export MSOL_GRAPH_CLIENT_ID MSOL_GRAPH_TENANT MSOL_UPLOAD_FOLDER MSOL_PROFILE_DIR MSOL_GRAPH_TOKEN_FILE
+}
+
+cmd_open() { # open <file>: a local Office file in Word/Excel/PowerPoint for the web, via OneDrive
+  [[ -n "${1:-}" ]] || die "usage: msol open <file>"
+  open_env
+  exec python3 "$HERE/msol-open.py" "$1"
+}
+
+cmd_onedrive() { # onedrive status|disconnect: the automatic-upload connection
+  open_env
+  exec python3 "$HERE/msol-open.py" --onedrive "${1:-status}"
+}
+
 cmd_note() {
   local text="$*"
   [[ -n "$text" ]] || { read -r -p "Note: " text; }
@@ -380,7 +415,7 @@ cmd_install() {
   mkdir -p "$MSOL_DESKTOP_DIR"
   local id name url icon comment n=0 removed=0 enabled wid f keep
   enabled="$(enabled_ids)"
-  keep=" msol-launcher.desktop msol-signin.desktop msol-edge.desktop "
+  keep=" msol-launcher.desktop msol-signin.desktop msol-edge.desktop msol-open.desktop "
   while IFS='|' read -r id name url icon comment _; do
     grep -qx -- "$id" <<<"$enabled" || continue
     wid="$(window_id_for "$url")"
@@ -398,6 +433,11 @@ cmd_install() {
   write_desktop "$MSOL_DESKTOP_DIR/msol-edge.desktop" "Microsoft 365 (browser window)" \
     "Browser window of the msol Edge profile" "\"$SELF\" signin --browser" \
     "$(icon_for m365 applications-office)" "msol-edge" "NoDisplay=true"
+  # Hidden from the menu, listed under "Open with" for Office files. Not made the
+  # default: double-clicking keeps opening your usual app.
+  write_desktop "$MSOL_DESKTOP_DIR/msol-open.desktop" "Microsoft 365 for the web" \
+    "Edit in Word, Excel or PowerPoint for the web (copies the file to OneDrive)" "\"$SELF\" open %f" \
+    "$(icon_for m365 applications-office)" "msol-open" "MimeType=$OPEN_MIME_TYPES"$'\n'"NoDisplay=true"
   # Remove entries of apps you turned off, and old-style msol-<id>.desktop files.
   for f in "$MSOL_DESKTOP_DIR"/*.desktop; do
     [[ -f "$f" && "$keep" != *" ${f##*/} "* ]] || continue
@@ -433,7 +473,8 @@ cmd_uninstall() { # uninstall [--all] [--yes]
   local data_dir="$HOME/.local/share/msol" edge_cfg="$HOME/.config/microsoft-edge" edge_cache="$HOME/.cache/Microsoft/Edge"
   local wipe=()
   if (( all )); then
-    wipe=("$MSOL_PROFILE_DIR" "$MSOL_EDGE_DIR" "$OFFICIAL_ICON_DIR" "$MSOL_USER_DIR" "$MSOL_STATE_DIR")
+    wipe=("$MSOL_PROFILE_DIR" "$MSOL_EDGE_DIR" "$OFFICIAL_ICON_DIR" "$MSOL_USER_DIR" "$MSOL_STATE_DIR"
+          "$MSOL_GRAPH_TOKEN_FILE")
     system_edge_installed || wipe+=("$edge_cfg" "$edge_cache")
     msol_edge_running && die "Microsoft app windows are still open. Close them (or use the launcher's Uninstall…), then try again."
     if (( ! yes )); then
@@ -472,7 +513,7 @@ cmd_uninstall() { # uninstall [--all] [--yes]
       [[ "$p" == "$HOME"/?* ]] || { echo "Skipped $p (not inside your home folder)"; continue; }
       rm -rf -- "$p" && removed+=("$p")
     done
-    rmdir "$data_dir/icons" "$data_dir" "$HOME/.cache/Microsoft" 2>/dev/null || true
+    rmdir "$data_dir/icons" "$data_dir/graph" "$data_dir" "$HOME/.cache/Microsoft" 2>/dev/null || true
     [[ -d "$data_dir" ]] || removed+=("$data_dir")
   fi
 
@@ -732,7 +773,9 @@ case "${1:-}" in
   note)      shift; cmd_note "$@" ;;
   ev)        shift; ev "${1:?kind}" "${2:-}" ;;
   open-url)  shift; cmd_open_url "$@" ;;
-  log)       shift; cmd_log "$@" ;;
+  open)      shift; cmd_open "$@" ;;
+  onedrive)  shift; cmd_onedrive "$@" ;;
+  log)      shift; cmd_log "$@" ;;
   ids)       cmd_ids ;;
   enable)    shift; cmd_set_enabled on "$@" ;;
   disable)   shift; cmd_set_enabled off "$@" ;;
@@ -755,6 +798,9 @@ Usage: msol <command>
   window <id> <a> show, hide, toggle or close an app's window, or print its status
   autostart <id> on|off|status  start an app at login, hidden (e.g. Teams, shown from the widget)
   open-url <url> open any https link as a window of its own
+  open <file>    edit a local .docx/.xlsx/.pptx/... in Word, Excel or PowerPoint for the web:
+                 offers to copy it to OneDrive first (also in "Open with" in the file manager)
+  onedrive status|disconnect  automatic uploads for 'open' (needs MSOL_GRAPH_CLIENT_ID)
   list           show all apps, their group, and which ones are shown
   enable <x>..   show apps: an id, a group (e.g. 'Power Platform'), 'all' or 'defaults'
   disable <x>..  hide apps the same way

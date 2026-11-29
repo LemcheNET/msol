@@ -55,6 +55,8 @@ ENABLED_FILE = CONFIG / "enabled-apps"
 ICON_STYLE_FILE = CONFIG / "icon-style"
 USER_ICON_DIR = CONFIG / "icons"
 OFFICIAL_ICON_DIR = Path.home() / ".local/share/msol/icons/official"
+GRAPH_TOKEN = Path(os.environ.get("MSOL_GRAPH_TOKEN_FILE",
+                                  Path.home() / ".local/share/msol/graph/token.json"))
 
 
 @dataclass
@@ -810,6 +812,8 @@ class Launcher(QWidget):
         if not self._close_all_apps("Sign out"):
             return
         shutil.rmtree(PROFILE, ignore_errors=True)
+        # The OneDrive upload token (msol open) belongs to the same account.
+        GRAPH_TOKEN.unlink(missing_ok=True)
         self.refresh()
 
     def _close_all_apps(self, title: str) -> bool:

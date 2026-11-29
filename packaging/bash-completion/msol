@@ -28,7 +28,7 @@ _msol_reply() {
 
 _msol() {
   local cur="${COMP_WORDS[COMP_CWORD]}" cmd="${COMP_WORDS[1]:-}" n=$COMP_CWORD
-  local commands="install gui signin signin-edge launch window autostart open-url list enable disable icons
+  local commands="install gui signin signin-edge launch window autostart open-url open onedrive list enable disable icons
     uninstall edge-install edge-update engine apparmor note log version"
   COMP_WORDBREAKS="${COMP_WORDBREAKS//:/}"
 
@@ -52,6 +52,8 @@ _msol() {
     apparmor)  (( n == 2 )) && _msol_reply $'status\ninstall' ;;
     signin)    (( n == 2 )) && _msol_reply "--browser" ;;
     log)       (( n == 2 )) && _msol_reply "-f" ;;
+    onedrive)  (( n == 2 )) && _msol_reply $'status\ndisconnect' ;;
+    open)      (( n == 2 )) && mapfile -t COMPREPLY < <(compgen -f -- "$cur") && compopt -o filenames ;;
     *)         COMPREPLY=() ;;
   esac
   return 0
