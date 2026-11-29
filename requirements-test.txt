@@ -1,0 +1,3 @@
+# Test tooling for CI (installed with --require-hashes). Pure-Python wheel, so it works on any runner.
+coverage==7.17.5 \
+    --hash=sha256:6365cc9f34508faeaaf59ff82b45f6bbda0c823c731039edabc2bd8e774879a7
