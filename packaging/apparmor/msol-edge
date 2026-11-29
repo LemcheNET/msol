@@ -1,0 +1,15 @@
+# AppArmor profile for msol's private Edge (see `msol edge-install`).
+#
+# Ubuntu 24.04+ (and Kubuntu 26.04) restrict unprivileged user namespaces, which
+# Chromium's sandbox needs. Edge from Microsoft's package has a profile; the
+# copy msol unpacks into your home directory does not, so without this Edge
+# aborts at startup ("No usable sandbox!", SIGTRAP). This grants `userns` to
+# that one binary only; it stays otherwise unconfined.
+abi <abi/4.0>,
+include <tunables/global>
+
+profile msol-edge /home/*/.local/share/msol/edge/*/opt/microsoft/msedge/msedge flags=(unconfined) {
+  userns,
+
+  include if exists <local/msol-edge>
+}

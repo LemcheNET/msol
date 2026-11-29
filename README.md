@@ -293,11 +293,40 @@ open in a full browser window again.
   MSOL_ENGINE=auto
   # Use Edge Beta or Dev for the private copy (then run msol edge-install):
   MSOL_EDGE_CHANNEL=beta
+  # Don't check daily for a newer Edge (private engine):
+  MSOL_EDGE_UPDATE_CHECK=off
   # Flatpak engine only: force a zoom factor instead of following KDE:
   MSOL_SCALE=1.25
   ```
 
 ## Troubleshooting
+
+**Keeping Edge up to date.** msol's own Edge doesn't update itself. Once a day,
+when you open an app, msol checks Microsoft's repository (signature-verified) in
+the background. If a newer Edge exists, it adds a `WARNING` to `msol log`, shows
+one desktop notification per version, and the launcher shows an **Update Edge…**
+banner. To check or update by hand:
+
+```bash
+msol edge-update --check   # prints installed and latest; exit status 10 = newer available
+msol edge-update           # installs the newest Edge (the previous version is kept)
+```
+
+Open app windows keep running the old version until you close and reopen them.
+Turn the daily check off with `MSOL_EDGE_UPDATE_CHECK=off` in `msol.conf`.
+
+**Edge crashes at start (`msedge` dumps core with SIGTRAP) on Ubuntu or Kubuntu 24.04+.**
+Those releases block unprivileged user namespaces through AppArmor, and Edge's
+sandbox needs them. Edge from Microsoft's own package has an AppArmor profile;
+the copy msol unpacks into your home directory does not, so Edge aborts before
+it opens a window. The msol `.deb` installs a profile (`/etc/apparmor.d/msol-edge`)
+that grants `userns` to that one binary. If you run msol from git or a tarball,
+or the `.deb` was installed before the profile existed, run:
+
+```bash
+msol apparmor status    # shows whether the restriction is on and the profile is present
+msol apparmor install   # installs and loads the profile (asks for sudo)
+```
 
 **The apps ask for a password after every restart.** The Edge profile itself
 needs to be signed in, not only the web pages. For work accounts, especially
