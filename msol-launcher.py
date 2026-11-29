@@ -575,7 +575,7 @@ class EdgeInstallDialog(QDialog):
         if text:
             self.detail.setText(text[-1])
         if lines and is_progress(lines[-1]):
-            pct = float(re.search(r"(\d+(?:[.,]\d+)?)%$", lines[-1]).group(1).replace(",", "."))
+            pct = float(re.search(r"(\d{1,3}(?:[.,]\d{1,3})?)%$", lines[-1]).group(1).replace(",", "."))
             self.bar.setRange(0, 100); self.bar.setValue(int(pct))
         elif self.bar.maximum() == 100:
             self.bar.setRange(0, 0)           # download done: checking and unpacking
