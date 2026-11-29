@@ -24,7 +24,12 @@ jobs:
           go-version: stable
           cache: false
       - name: Install nfpm
-        run: go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.49.0
+        run: |
+          # Pinned release tarball, verified against its published SHA-256.
+          curl --proto '=https' --tlsv1.2 -fsSL -o /tmp/nfpm.tar.gz https://github.com/goreleaser/nfpm/releases/download/v2.49.0/nfpm_2.49.0_Linux_x86_64.tar.gz
+          echo "2afaa5ffb5e3493402e31e7c67a5a1fb42133e3f66fc315ca0051934125561c7  /tmp/nfpm.tar.gz" | sha256sum -c -
+          mkdir -p "$(go env GOPATH)/bin"
+          tar -xzf /tmp/nfpm.tar.gz -C "$(go env GOPATH)/bin" nfpm
       - name: Build
         env:
           TAG: ${{ github.ref_name }}

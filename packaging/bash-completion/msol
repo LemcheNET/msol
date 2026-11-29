@@ -1,0 +1,60 @@
+# bash completion for msol (installed as /usr/share/bash-completion/completions/msol)
+
+_msol_apps_file() {
+  local user="${XDG_CONFIG_HOME:-$HOME/.config}/msol/apps.conf" self
+  if [[ -f "${MSOL_APPS_FILE:-}" ]]; then echo "$MSOL_APPS_FILE"
+  elif [[ -f "$user" ]]; then echo "$user"
+  else
+    self="$(readlink -f "$(command -v msol 2>/dev/null)" 2>/dev/null)"
+    [[ -n "$self" && -f "${self%/*}/apps.conf" ]] && echo "${self%/*}/apps.conf" || echo /usr/lib/msol/apps.conf
+  fi
+}
+
+# _msol_app_words ids|groups: app ids, or app group names, from apps.conf (one per line)
+_msol_app_words() {
+  local f; f="$(_msol_apps_file)"; [[ -r "$f" ]] || return 0
+  sed -e 's/[[:space:]]#.*//' -e 's/^#.*//' -e '/^[[:space:]]*$/d' "$f" |
+    awk -F'|' -v what="$1" '{ gsub(/^[ \t]+|[ \t]+$/, "", $1); gsub(/^[ \t]+|[ \t]+$/, "", $6)
+      if (what == "ids") print $1; else if ($6 != "") print $6 }' | sort -u
+}
+
+# _msol_reply <words-one-per-line>: fill COMPREPLY with the words matching the current word
+_msol_reply() {
+  local w; COMPREPLY=()
+  while IFS= read -r w; do
+    [[ -n "$w" && "$w" == "$cur"* ]] && COMPREPLY+=("$(printf '%q' "$w")")
+  done <<<"$1"
+}
+
+_msol() {
+  local cur="${COMP_WORDS[COMP_CWORD]}" cmd="${COMP_WORDS[1]:-}" n=$COMP_CWORD
+  local commands="install gui signin signin-edge launch window autostart open-url list enable disable icons
+    uninstall edge-install edge-update engine apparmor note log version"
+  COMP_WORDBREAKS="${COMP_WORDBREAKS//:/}"
+
+  if (( n == 1 )); then _msol_reply "$(tr -s ' \n' '\n\n' <<<"$commands")"; return 0; fi
+
+  case "$cmd" in
+    launch)    (( n == 2 )) && _msol_reply "$(_msol_app_words ids)"
+               (( n == 3 )) && _msol_reply "--hidden" ;;
+    window)    (( n == 2 )) && _msol_reply "$(_msol_app_words ids)"
+               (( n == 3 )) && _msol_reply $'show\nhide\ntoggle\nclose\nstatus' ;;
+    autostart) (( n == 2 )) && _msol_reply "$(_msol_app_words ids)"
+               (( n == 3 )) && _msol_reply $'on\noff\nstatus' ;;
+    icon)      (( n == 2 )) && _msol_reply "$(_msol_app_words ids)" ;;
+    enable|disable)
+               _msol_reply "$(printf '%s\n' all defaults; _msol_app_words ids; _msol_app_words groups)" ;;
+    icons)     (( n == 2 )) && _msol_reply $'status\ngeneric\nofficial'
+               (( n == 3 )) && [[ "${COMP_WORDS[2]}" == official ]] && _msol_reply "--refresh" ;;
+    uninstall) _msol_reply $'--all\n--yes' ;;
+    edge-update) (( n == 2 )) && _msol_reply "--check"
+                 (( n == 3 )) && [[ "${COMP_WORDS[2]}" == --check ]] && _msol_reply "--quiet" ;;
+    apparmor)  (( n == 2 )) && _msol_reply $'status\ninstall' ;;
+    signin)    (( n == 2 )) && _msol_reply "--browser" ;;
+    log)       (( n == 2 )) && _msol_reply "-f" ;;
+    *)         COMPREPLY=() ;;
+  esac
+  return 0
+}
+
+complete -F _msol msol

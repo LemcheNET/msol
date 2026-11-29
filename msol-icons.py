@@ -24,6 +24,7 @@ FABRIC = "https://res-1.cdn.office.net/files/fabric-cdn-prod_20230815.002/assets
 LOGIN_HOSTS = ("login.microsoftonline.com", "login.live.com", "login.microsoft.com", "login.windows.net")
 UA = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) msol-icons"}
 MAX_BYTES = 2_000_000
+APP_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")   # becomes a file name, so no slashes or dots
 
 
 def fetch(url: str) -> tuple[str, str, bytes]:
@@ -38,7 +39,7 @@ def is_svg(data: bytes) -> bool:
 
 
 def size_of(s: str) -> int:
-    m = re.search(r"(\d+)x(\d+)", s or "")
+    m = re.search(r"(\d{1,5})x\d{1,5}", s or "")
     return int(m.group(1)) if m else (10_000 if (s or "").strip() == "any" else 0)
 
 
@@ -143,14 +144,19 @@ def get_icon(app_id: str, source: str, app_url: str, dest: Path) -> str:
 
 
 def main() -> int:
-    outdir = Path(sys.argv[1]); outdir.mkdir(parents=True, exist_ok=True)
+    outdir = Path(sys.argv[1]).resolve(); outdir.mkdir(parents=True, exist_ok=True)
     refresh = bool(os.environ.get("MSOL_REFRESH"))
     for line in sys.stdin:
         parts = line.rstrip("\n").split("|")
         if len(parts) < 3 or not parts[0]:
             continue
         app_id, source, url = parts[0], parts[1], parts[2]
+        if not APP_ID.fullmatch(app_id):
+            print(f"  {app_id[:30]!r:<14} skipped: not a valid app id")
+            continue
         dest = outdir / app_id
+        if dest.resolve().parent != outdir:
+            continue
         if not refresh and (dest.with_suffix(".svg").exists() or dest.with_suffix(".png").exists()):
             print(f"  {app_id:<14} kept (use --refresh to fetch again)")
             continue

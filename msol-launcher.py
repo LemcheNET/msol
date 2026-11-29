@@ -547,9 +547,9 @@ class CustomizeDialog(QDialog):
 class EdgeInstallDialog(QDialog):
     """Runs `msol edge-install` (then `msol install`) and shows its progress."""
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(self, parent: QWidget | None = None, update: bool = False) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Install msol's Edge")
+        self.setWindowTitle("Update msol's Edge" if update else "Install msol's Edge")
         self.setMinimumWidth(520)
         self.label = QLabel("Downloading and checking Microsoft Edge…"); self.label.setWordWrap(True)
         self.bar = QProgressBar(); self.bar.setRange(0, 0)
@@ -560,11 +560,12 @@ class EdgeInstallDialog(QDialog):
         lay.addWidget(self.label); lay.addWidget(self.bar); lay.addWidget(self.detail); lay.addLayout(row)
         self.output = ""
         self.ok: bool | None = None          # None while running
+        self.is_update = update
         self.proc = QProcess(self)
         self.proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
         self.proc.readyReadStandardOutput.connect(self._read)
         self.proc.finished.connect(self._finished)
-        self.proc.start(str(MSOL), ["edge-install"])
+        self.proc.start(str(MSOL), ["edge-update" if update else "edge-install"])
 
     def _read(self) -> None:
         self.output += bytes(self.proc.readAllStandardOutput()).decode(errors="replace")
@@ -574,7 +575,7 @@ class EdgeInstallDialog(QDialog):
         if text:
             self.detail.setText(text[-1])
         if lines and is_progress(lines[-1]):
-            pct = float(re.search(r"(\d+(?:[.,]\d+)?)%$", lines[-1]).group(1).replace(",", "."))
+            pct = float(re.search(r"(\d{1,3}(?:[.,]\d{1,3})?)%$", lines[-1]).group(1).replace(",", "."))
             self.bar.setRange(0, 100); self.bar.setValue(int(pct))
         elif self.bar.maximum() == 100:
             self.bar.setRange(0, 0)           # download done: checking and unpacking
@@ -586,11 +587,11 @@ class EdgeInstallDialog(QDialog):
         if not self.ok:
             lines = [l.strip() for l in re.split(r"[\r\n]", self.output) if l.strip()]
             errors = [l for l in lines if l.startswith("msol:") or "curl:" in l]
-            self.label.setText("<b>Edge could not be installed.</b>")
+            self.label.setText("<b>Edge could not be updated.</b>" if self.is_update else "<b>Edge could not be installed.</b>")
             self.detail.setText((errors or lines or ["Unknown error"])[-1])
             return
         subprocess.run([str(MSOL), "install"], capture_output=True)   # menu entries for the new Edge
-        self.label.setText("<b>msol's own Edge is installed.</b>")
+        self.label.setText("<b>msol's own Edge is up to date.</b>" if self.is_update else "<b>msol's own Edge is installed.</b>")
         running = bool(edge_pids())
         self.detail.setText(
             ("Close all Microsoft app windows, then open them again from here or the menu, so they "
@@ -625,12 +626,13 @@ class Launcher(QWidget):
         self.warning = QFrame(); self.warning.setObjectName("warning")
         self.warning_text = QLabel(); self.warning_text.setWordWrap(True)
         self.install_edge_btn = QPushButton(QIcon.fromTheme("download"), "Install msol's Edge…")
-        self.install_edge_btn.clicked.connect(self.install_edge)
+        self.install_edge_btn.clicked.connect(lambda: self.install_edge(self.edge_update_pending))
         wl = QHBoxLayout(self.warning); wl.setContentsMargins(12, 8, 12, 8)
         icon = QLabel(); icon.setPixmap(QIcon.fromTheme("dialog-warning").pixmap(22, 22))
         wl.addWidget(icon, 0, Qt.AlignmentFlag.AlignTop); wl.addWidget(self.warning_text, 1)
         wl.addWidget(self.install_edge_btn, 0, Qt.AlignmentFlag.AlignVCenter)
         self.warning.hide()
+        self.edge_update_pending = False   # the banner offers an update, not a first install
 
         self.tiles = QWidget()
         self.tiles_layout = QVBoxLayout(self.tiles); self.tiles_layout.setContentsMargins(0, 0, 8, 0)
@@ -750,7 +752,19 @@ class Launcher(QWidget):
         """Warn (and on start, offer to install) when msol's own Edge is missing."""
         e = edge_engine()
         if e.get("engine") == "private":
-            self.warning.hide(); return
+            if e.get("update") == "available":
+                self.warning_text.setText(
+                    f"<b>A newer Microsoft Edge is available</b> ({e.get('latest', '?')}). Update msol's Edge to "
+                    "get the latest security fixes. Open app windows keep running the old version until you "
+                    "close and reopen them.")
+                self.edge_update_pending = True
+                self.install_edge_btn.setText("Update Edge…"); self.install_edge_btn.setVisible(True)
+                self.warning.show()
+            else:
+                self.warning.hide()
+            return
+        self.edge_update_pending = False
+        self.install_edge_btn.setText("Install msol's Edge…")
         chosen = e.get("setting") == "flatpak"
         self.warning_text.setText(
             "<b>Not using msol's own Edge.</b> The apps run in the Flatpak Edge"
@@ -771,10 +785,10 @@ class Launcher(QWidget):
             f"it into {Path.home() / '.local/share/msol/edge'}. No administrator rights are needed.",
             QMessageBox.StandardButton.No | QMessageBox.StandardButton.Yes, QMessageBox.StandardButton.Yes)
         if answer == QMessageBox.StandardButton.Yes:
-            self.install_edge()
+            self.install_edge(False)
 
-    def install_edge(self) -> None:
-        if EdgeInstallDialog(self).exec():
+    def install_edge(self, update: bool = False) -> None:
+        if EdgeInstallDialog(self, update).exec():
             self.edge_check()
             self.build_tiles()
             self.refresh()

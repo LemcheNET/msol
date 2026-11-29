@@ -203,6 +203,7 @@ icon_for() { # icon_for <id> <fallback>: your icon > project icons/ > official (
 cmd_launch() { # launch <id> [--hidden]
   local id="${1:-}"; [[ -n "$id" ]] || die "usage: msol launch <id> [--hidden]"
   local url; url="$(app_field "$id" 3)" || die "unknown app '$id' (see: msol list)"
+  edge_update_notice
   ev LAUNCH "$id from $(caller) (engine=$MSOL_ENGINE, edge running=$(edge_running))${2:+ $2}"
   if [[ "${2:-}" == --hidden ]]; then
     # Hide the window as soon as it appears (e.g. Teams at login, kept in the widget).
@@ -546,43 +547,113 @@ cmd_icons() {
   esac
 }
 
-# Downloads the newest official Edge .deb from packages.microsoft.com, verifies
-# it (repository signature -> Packages index -> package SHA256) and unpacks it
-# into $MSOL_EDGE_DIR/<version>. No root, no apt repository, no system changes.
-cmd_edge_install() {
-  local repo="https://packages.microsoft.com/repos/edge" pkg="microsoft-edge-$MSOL_EDGE_CHANNEL"
-  local work; work="$(mktemp -d "${XDG_CACHE_HOME:-$HOME/.cache}/msol-edge.XXXXXX")"
-  trap 'rm -rf "$work"' RETURN
+EDGE_REPO="https://packages.microsoft.com/repos/edge"
+EDGE_CHECK_FILE="${XDG_CACHE_HOME:-$HOME/.cache}/msol/edge-latest"         # "<epoch> <version>"
+EDGE_NOTIFIED_FILE="${XDG_CACHE_HOME:-$HOME/.cache}/msol/edge-notified"    # last version we notified about
+MSOL_EDGE_UPDATE_CHECK="${MSOL_EDGE_UPDATE_CHECK:-on}"                     # on | off: daily check for a newer Edge
+
+# edge_latest <workdir>: newest Edge in Microsoft's repository, verified
+# (repository signature -> Packages index checksum). Sets EDGE_VERSION,
+# EDGE_SIZE, EDGE_FILE and EDGE_SHA, or dies.
+edge_latest() {
+  local work="$1" repo="$EDGE_REPO" pkg="microsoft-edge-$MSOL_EDGE_CHANNEL"
   command -v gpgv >/dev/null || die "gpgv is needed to verify the download"
 
-  echo "Fetching Microsoft's signing key and repository index…"
-  curl -fsSL https://packages.microsoft.com/keys/microsoft.asc | gpg --dearmor > "$work/microsoft.gpg"
+  local key_url="https://packages.microsoft.com/keys/microsoft.asc"
+  echo "Fetching Microsoft's signing key and repository index:"
+  echo "  $key_url"
+  curl -fsSL "$key_url" | gpg --dearmor > "$work/microsoft.gpg"
+  echo "  $repo/dists/stable/InRelease"
   curl -fsSL "$repo/dists/stable/InRelease" -o "$work/InRelease"
   gpgv --keyring "$work/microsoft.gpg" "$work/InRelease" 2>/dev/null \
     || die "repository signature check failed"
   echo "  repository signature OK"
 
+  echo "  $repo/dists/stable/main/binary-amd64/Packages.gz"
   curl -fsSL "$repo/dists/stable/main/binary-amd64/Packages.gz" -o "$work/Packages.gz"
   local want got
   want="$(awk '/^SHA256:/{s=1;next} /^[A-Z]/{s=0} s && $3=="main/binary-amd64/Packages.gz"{print $1}' "$work/InRelease")"
   got="$(sha256sum "$work/Packages.gz" | cut -d' ' -f1)"
   [[ -n "$want" && "$want" == "$got" ]] || die "package index checksum mismatch"
 
-  local line version size file sha
+  local line
   line="$(gunzip -c "$work/Packages.gz" | awk -v p="$pkg" 'BEGIN{RS="";FS="\n"}
     { v=f=s=h=n=""; for(i=1;i<=NF;i++){ split($i,a,": ");
         if(a[1]=="Package")n=a[2]; if(a[1]=="Version")v=a[2]; if(a[1]=="Filename")f=a[2];
         if(a[1]=="Size")s=a[2]; if(a[1]=="SHA256")h=a[2] }
       if(n==p) print v, s, f, h }' | sort -V | tail -1)"
-  read -r version size file sha <<<"$line"
-  [[ -n "${sha:-}" ]] || die "no $pkg package found in the repository"
+  read -r EDGE_VERSION EDGE_SIZE EDGE_FILE EDGE_SHA <<<"$line"
+  [[ -n "${EDGE_SHA:-}" ]] || die "no $pkg package found in the repository"
+}
+
+edge_installed_version() { # version of the private Edge that is 'current', or nothing
+  [[ -L "$MSOL_EDGE_DIR/current" ]] && basename "$(readlink "$MSOL_EDGE_DIR/current")" || true
+}
+
+edge_newer() { # edge_newer <latest> <installed>: true when <latest> is a newer version
+  [[ -n "$1" && -n "$2" && "$1" != "$2" && "$(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -1)" == "$1" ]]
+}
+
+# msol edge-update --check [--quiet]: compare the installed Edge with the newest
+# one Microsoft publishes. Exit 0 = up to date, 10 = newer version available.
+cmd_edge_check() {
+  local quiet="${1:-}" work; mkdir -p "${XDG_CACHE_HOME:-$HOME/.cache}"
+  work="$(mktemp -d "${XDG_CACHE_HOME:-$HOME/.cache}/msol-edge.XXXXXX")"
+  trap 'rm -rf "$work"' RETURN
+  edge_latest "$work"
+  mkdir -p "$(dirname "$EDGE_CHECK_FILE")"
+  printf '%s %s\n' "$(date +%s)" "$EDGE_VERSION" > "$EDGE_CHECK_FILE"
+  local cur; cur="$(edge_installed_version)"
+  if [[ -z "$cur" ]]; then
+    [[ "$quiet" == --quiet ]] || echo "msol's own Edge is not installed; the newest is $EDGE_VERSION. Install it: msol edge-install"
+    return 0
+  fi
+  if edge_newer "$EDGE_VERSION" "$cur"; then
+    [[ "$quiet" == --quiet ]] || { echo "installed: $cur"; echo "latest:    $EDGE_VERSION"
+      echo "A newer Edge is available. Update: msol edge-update"; }
+    return 10
+  fi
+  [[ "$quiet" == --quiet ]] || echo "Edge $cur is up to date."
+}
+
+# Run at app launch: warn (event log + one desktop notification per version) when
+# the cached daily check found a newer Edge, and refresh a stale cache in the background.
+edge_update_notice() {
+  [[ "$MSOL_ENGINE" == private && "$MSOL_EDGE_UPDATE_CHECK" == on ]] || return 0
+  local stamp=0 latest="" cur
+  [[ -f "$EDGE_CHECK_FILE" ]] && read -r stamp latest < "$EDGE_CHECK_FILE" || true
+  if (( $(date +%s) - ${stamp:-0} > 86400 )); then
+    ( "$SELF" edge-update --check --quiet >/dev/null 2>&1 || true ) </dev/null >/dev/null 2>&1 &
+    disown
+  fi
+  cur="$(edge_installed_version)"
+  if edge_newer "$latest" "$cur"; then
+    ev WARNING "a newer Edge is available ($cur -> $latest). Update: msol edge-update"
+    if [[ "$(cat "$EDGE_NOTIFIED_FILE" 2>/dev/null || true)" != "$latest" ]] && command -v notify-send >/dev/null; then
+      notify-send -a msol "Microsoft Edge update available" \
+        "msol's Edge is $cur; $latest is out. Update with 'msol edge-update' or from the launcher." || true
+      echo "$latest" > "$EDGE_NOTIFIED_FILE"
+    fi
+  fi
+}
+
+# Downloads the newest official Edge .deb from packages.microsoft.com, verifies
+# it (repository signature -> Packages index -> package SHA256) and unpacks it
+# into $MSOL_EDGE_DIR/<version>. No root, no apt repository, no system changes.
+cmd_edge_install() {
+  local work; mkdir -p "${XDG_CACHE_HOME:-$HOME/.cache}"
+  work="$(mktemp -d "${XDG_CACHE_HOME:-$HOME/.cache}/msol-edge.XXXXXX")"
+  trap 'rm -rf "$work"' RETURN
+  edge_latest "$work"
+  local repo="$EDGE_REPO" pkg="microsoft-edge-$MSOL_EDGE_CHANNEL" version="$EDGE_VERSION" size="$EDGE_SIZE" file="$EDGE_FILE" sha="$EDGE_SHA"
 
   local current=""; [[ -L "$MSOL_EDGE_DIR/current" ]] && current="$(basename "$(readlink "$MSOL_EDGE_DIR/current")")"
   if [[ "$current" == "$version" ]]; then
     echo "Edge $version is already installed and current."; return 0
   fi
 
-  echo "Downloading $pkg $version ($((size/1024/1024)) MiB)…"
+  echo "Downloading $pkg $version ($((size/1024/1024)) MiB) from:"
+  echo "  $repo/$file"
   curl -fL --progress-bar "$repo/$file" -o "$work/edge.deb"
   [[ "$(sha256sum "$work/edge.deb" | cut -d' ' -f1)" == "$sha" ]] || die "package checksum mismatch"
   echo "  package checksum OK"
@@ -595,6 +666,44 @@ cmd_edge_install() {
   echo "Installed Edge $version in $MSOL_EDGE_DIR/$version (now 'current')."
   [[ -n "$current" ]] && echo "Previous version $current is kept; delete it from $MSOL_EDGE_DIR when you no longer need it."
   echo "Restart the Microsoft apps to use it, and run 'msol install' to refresh the launchers."
+  if apparmor_restricted && [[ ! -f "$APPARMOR_PROFILE" ]]; then
+    echo "Note: this system restricts user namespaces, so Edge will crash at start until you run: msol apparmor install"
+  fi
+}
+
+# Ubuntu 24.04+ restricts unprivileged user namespaces, which Edge's sandbox
+# needs, and the Edge msol unpacks into $HOME has no AppArmor profile: it then
+# aborts at startup (SIGTRAP, "No usable sandbox!"). The profile grants `userns`
+# to that one binary. The .deb installs it; this covers git/tarball installs.
+APPARMOR_PROFILE=/etc/apparmor.d/msol-edge
+APPARMOR_DEFAULT_GLOB="/home/*/.local/share/msol/edge/*/opt/microsoft/msedge/msedge"
+
+apparmor_restricted() {
+  [[ "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)" == 1 ]]
+}
+
+cmd_apparmor() {
+  local src="$HERE/packaging/apparmor/msol-edge"
+  [[ -f "$src" ]] || src="$APPARMOR_PROFILE"
+  case "${1:-status}" in
+    status)
+      echo "userns restricted by AppArmor: $(apparmor_restricted && echo yes || echo no)"
+      echo "msol-edge profile:             $([[ -f "$APPARMOR_PROFILE" ]] && echo "present ($APPARMOR_PROFILE)" || echo missing)"
+      if apparmor_restricted && [[ ! -f "$APPARMOR_PROFILE" ]]; then
+        echo "Edge will likely crash at start. Fix: msol apparmor install"
+      fi ;;
+    install)
+      [[ -f "$src" ]] || die "profile not found: $src"
+      command -v apparmor_parser >/dev/null || die "apparmor_parser not found (apt install apparmor)"
+      local tmp; tmp="$(mktemp)"
+      # A non-default MSOL_EDGE_DIR needs its own path in the profile.
+      sed "s|$APPARMOR_DEFAULT_GLOB|$(readlink -m "$MSOL_EDGE_DIR")/*/opt/microsoft/msedge/msedge|" "$src" > "$tmp"
+      echo "Installing $APPARMOR_PROFILE (needs sudo)…"
+      sudo install -m 0644 "$tmp" "$APPARMOR_PROFILE" && rm -f "$tmp"
+      sudo apparmor_parser -r "$APPARMOR_PROFILE"
+      echo "Done. Start the Microsoft apps again." ;;
+    *) die "usage: msol apparmor [status|install]" ;;
+  esac
 }
 
 cmd_engine() {
@@ -603,6 +712,11 @@ cmd_engine() {
   echo "private: $([[ -x "$PRIVATE_EDGE_BIN" ]] && echo installed || echo missing)"
   echo "binary:  ${MSOL_EDGE[*]}"
   echo "display: $MSOL_OZONE"
+  if [[ "$MSOL_ENGINE" == private ]]; then
+    local stamp latest=""; [[ -f "$EDGE_CHECK_FILE" ]] && read -r stamp latest < "$EDGE_CHECK_FILE" || true
+    [[ -n "$latest" ]] && echo "latest:  $latest"
+    echo "update:  $(edge_newer "$latest" "$(edge_installed_version)" && echo available || echo none)"
+  fi
   [[ "$MSOL_ENGINE" == private ]] && "${MSOL_EDGE[0]}" --version 2>/dev/null || true
 }
 
@@ -611,8 +725,10 @@ case "${1:-}" in
   window)    shift; cmd_window "$@" ;;
   autostart) shift; cmd_autostart "$@" ;;
   icon)      shift; icon_for "${1:?id}" "$(app_field "$1" 4)" ;;
-  edge-install|edge-update) cmd_edge_install ;;
+  edge-install) cmd_edge_install ;;
+  edge-update)  shift; if [[ "${1:-}" == --check ]]; then shift; cmd_edge_check "$@"; else cmd_edge_install; fi ;;
   engine)    cmd_engine ;;
+  apparmor)  shift; cmd_apparmor "$@" ;;
   note)      shift; cmd_note "$@" ;;
   ev)        shift; ev "${1:?kind}" "${2:-}" ;;
   open-url)  shift; cmd_open_url "$@" ;;
@@ -647,8 +763,11 @@ Usage: msol <command>
   uninstall --all  also delete the sign-in profile, msol's Edge, icons, settings and event log
                  (asks first; add --yes to skip the question)
   edge-install   download, verify and unpack msol's own native Edge (no root)
-  edge-update    same as edge-install: fetch the newest version if there is one
+  edge-update    install the newest Edge if there is one (keeps the previous version)
+  edge-update --check  only say whether a newer Edge exists (exit 10 if so); msol also checks
+                 daily at app launch and warns (turn off: MSOL_EDGE_UPDATE_CHECK=off)
   engine         show which Edge msol uses (private or flatpak)
+  apparmor [status|install]  check/install the AppArmor profile Edge's sandbox needs (Ubuntu 24.04+)
   note <text>    add your own line to the event log, e.g. 'msol note closed all, reopened Word'
   log [N|-f]     show the last N events (default 60), or follow them live with -f
   version        show msol's version

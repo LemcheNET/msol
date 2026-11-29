@@ -80,6 +80,20 @@ def decide(url: str) -> tuple[str, str]:
     return "keep", "not a Microsoft site"
 
 
+APP_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
+BAD_URL_CHARS = re.compile(r"[\x00-\x20\x7f]")
+
+
+def safe_url(url: str) -> str | None:
+    """The URL if it is a plain https link, else None. It becomes a command argument, so it
+    must start with https:// (never a dash) and hold no spaces or control characters."""
+    if len(url) > 4096 or BAD_URL_CHARS.search(url):
+        return None
+    if urllib.parse.urlparse(url).scheme != "https" or not url.startswith("https://"):
+        return None
+    return url
+
+
 def read_msg() -> dict | None:
     raw = sys.stdin.buffer.read(4)
     if len(raw) < 4:
@@ -98,8 +112,12 @@ def main() -> int:
     msg = read_msg()
     if not msg or "url" not in msg:
         send({"action": "keep"}); return 0
-    url = str(msg["url"])
+    url = safe_url(str(msg["url"]))
+    if url is None:
+        send({"action": "keep"}); return 0
     action, detail = decide(url)
+    if action == "launch" and not APP_ID.fullmatch(detail):
+        action, detail = "keep", "invalid app id"
     short = urllib.parse.urlparse(url)._replace(query="", fragment="").geturl()
     if action == "launch":
         subprocess.run([str(MSOL), "ev", "LINK", f"{short} -> app '{detail}'"])
