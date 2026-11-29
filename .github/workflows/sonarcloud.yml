@@ -27,8 +27,12 @@ jobs:
         run: echo "::notice::SONAR_TOKEN is not set; SonarQube Cloud analysis skipped."
       - name: Run tests with coverage
         if: env.SONAR_TOKEN != ''
+        env:
+          QT_QPA_PLATFORM: offscreen   # the launcher tests run without a display
         run: |
-          python3 -m venv "$RUNNER_TEMP/venv"
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends python3-pyqt6
+          python3 -m venv --system-site-packages "$RUNNER_TEMP/venv"
           "$RUNNER_TEMP/venv/bin/pip" install --require-hashes -r requirements-test.txt
           "$RUNNER_TEMP/venv/bin/python" -m coverage run --source=. --omit='tests/*' -m unittest discover -s tests
           "$RUNNER_TEMP/venv/bin/python" -m coverage xml -o coverage.xml
