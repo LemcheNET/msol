@@ -40,6 +40,12 @@ MSOL_GRAPH_CLIENT_ID="${MSOL_GRAPH_CLIENT_ID:-}"
 MSOL_GRAPH_TENANT="${MSOL_GRAPH_TENANT:-common}"
 MSOL_UPLOAD_FOLDER="${MSOL_UPLOAD_FOLDER:-msol uploads}"   # OneDrive folder for uploaded copies
 MSOL_GRAPH_TOKEN_FILE="${MSOL_GRAPH_TOKEN_FILE:-$HOME/.local/share/msol/graph/token.json}"
+# Offline: opening an app that needs a network while offline shows a notice that
+# offers your synced OneDrive folder instead (off = open it without a word). Apps
+# in MSOL_OFFLINE_APPS have an offline mode of their own and open without the notice.
+MSOL_OFFLINE_CHECK="${MSOL_OFFLINE_CHECK:-on}"
+MSOL_OFFLINE_APPS="${MSOL_OFFLINE_APPS:-outlook calendar}"
+MSOL_ONEDRIVEGUI_DIR="${MSOL_ONEDRIVEGUI_DIR:-$HOME/.local/share/msol/onedrivegui}"   # OneDriveGUI AppImages
 CONF="${XDG_CONFIG_HOME:-$HOME/.config}/msol/msol.conf"
 # shellcheck source=/dev/null
 [[ -f "$CONF" ]] && source "$CONF"
@@ -210,6 +216,12 @@ icon_for() { # icon_for <id> <fallback>: your icon > project icons/ > official (
 cmd_launch() { # launch <id> [--hidden]
   local id="${1:-}"; [[ -n "$id" ]] || die "usage: msol launch <id> [--hidden]"
   local url; url="$(app_field "$id" 3)" || die "unknown app '$id' (see: msol list)"
+  # Offline: say so before an app that can't work opens as an empty window. Not
+  # for hidden starts: at login the network is often not up yet.
+  if [[ "$MSOL_OFFLINE_CHECK" == on && "${2:-}" != --hidden && " $MSOL_OFFLINE_APPS " != *" $id "* ]] &&
+     [[ "$(connectivity)" == offline ]]; then
+    offline_notice "$id" || return 0
+  fi
   edge_update_notice
   ev LAUNCH "$id from $(caller) (engine=$MSOL_ENGINE, edge running=$(edge_running))${2:+ $2}"
   if [[ "${2:-}" == --hidden ]]; then
@@ -415,7 +427,7 @@ cmd_install() {
   mkdir -p "$MSOL_DESKTOP_DIR"
   local id name url icon comment n=0 removed=0 enabled wid f keep
   enabled="$(enabled_ids)"
-  keep=" msol-launcher.desktop msol-signin.desktop msol-edge.desktop msol-open.desktop "
+  keep=" msol-launcher.desktop msol-signin.desktop msol-edge.desktop msol-open.desktop msol-onedrivegui.desktop "
   while IFS='|' read -r id name url icon comment _; do
     grep -qx -- "$id" <<<"$enabled" || continue
     wid="$(window_id_for "$url")"
@@ -474,7 +486,7 @@ cmd_uninstall() { # uninstall [--all] [--yes]
   local wipe=()
   if (( all )); then
     wipe=("$MSOL_PROFILE_DIR" "$MSOL_EDGE_DIR" "$OFFICIAL_ICON_DIR" "$MSOL_USER_DIR" "$MSOL_STATE_DIR"
-          "$MSOL_GRAPH_TOKEN_FILE")
+          "$MSOL_GRAPH_TOKEN_FILE" "$MSOL_ONEDRIVEGUI_DIR")
     system_edge_installed || wipe+=("$edge_cfg" "$edge_cache")
     msol_edge_running && die "Microsoft app windows are still open. Close them (or use the launcher's Uninstall…), then try again."
     if (( ! yes )); then
@@ -482,6 +494,7 @@ cmd_uninstall() { # uninstall [--all] [--yes]
       for p in "${wipe[@]}"; do [[ -e "$p" ]] && printf '  %-60s %s\n' "$p" "$(du -sh "$p" 2>/dev/null | cut -f1)"; done
       echo "That signs you out of all Microsoft apps and removes msol's own Edge,"
       echo "your app choices, icons and the event log. It cannot be undone."
+      echo "Your OneDrive files, the OneDrive client and its settings ($OD_CONF) are kept."
       read -r -p "Type 'yes' to continue: " a
       [[ "$a" == yes ]] || { echo "Cancelled, nothing removed."; return 1; }
     fi
@@ -747,6 +760,499 @@ cmd_apparmor() {
   esac
 }
 
+# ---- offline: what works without a network ---------------------------------------
+# The web apps need a connection, and a caching proxy can't stand in for one: their
+# pages are live, signed-in API calls. What does work offline is Outlook's own
+# offline mode (kept in msol's Edge profile) and OneDrive files synced to this
+# computer by the OneDrive client (msol sync), opened in desktop apps.
+
+connectivity() { # prints online or offline (MSOL_NET=online|offline forces one, for tests)
+  case "${MSOL_NET:-}" in online|offline) echo "$MSOL_NET"; return 0 ;; esac
+  if command -v nmcli >/dev/null; then
+    case "$(nmcli -t networking connectivity 2>/dev/null || true)" in
+      full) echo online; return 0 ;;
+      none) echo offline; return 0 ;;
+    esac
+  fi
+  # No NetworkManager, or it isn't sure (limited, portal, unknown): ask Microsoft.
+  curl -s -o /dev/null --max-time 4 https://login.microsoftonline.com/ && echo online || echo offline
+}
+
+has_display() { [[ -n "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ]]; }
+
+# offline_notice <id>: tell the user the app can't load offline and offer the
+# synced OneDrive folder. Returns 0 to open the app anyway, 1 to leave it closed.
+offline_notice() {
+  local id="$1" name dir rc=0 a
+  name="$(app_field "$id" 2)"; dir="$(sync_dir)"
+  [[ -d "$dir" ]] || dir=""
+  local msg="You're offline. $name needs an internet connection and won't load until you're back online."
+  ev OFFLINE "$id: no network connection (from $(caller))"
+  if command -v kdialog >/dev/null && has_display; then
+    if [[ -n "$dir" ]]; then
+      kdialog --title "$name" --warningyesnocancel "$msg"$'\n\n'"Your synced OneDrive files are in $dir and work offline." \
+        --yes-label "Open OneDrive folder" --no-label "Open $name anyway" --cancel-label "Cancel" || rc=$?
+      case "$rc" in
+        0) ev OFFLINE "$id: opened the OneDrive folder instead"; xdg-open "$dir" >/dev/null 2>&1 & return 1 ;;
+        1) return 0 ;;
+        *) return 1 ;;
+      esac
+    fi
+    kdialog --title "$name" --warningcontinuecancel "$msg"$'\n\n'"To have your files offline, set up OneDrive sync: Microsoft 365 Launcher → Work offline… (or: msol sync setup)." \
+      --continue-label "Open $name anyway" || return 1
+    return 0
+  fi
+  if [[ -t 0 ]]; then
+    echo "$msg"
+    [[ -n "$dir" ]] && echo "Your synced OneDrive files are in $dir." || echo "To have your files offline: msol sync setup"
+    read -r -p "Open $name anyway? [y/N] " a
+    [[ "$a" == [yY]* ]]
+    return
+  fi
+  command -v notify-send >/dev/null && notify-send -a msol "You're offline" "$msg" || true
+  return 0
+}
+
+cmd_offline() { # offline [status|outlook]
+  case "${1:-status}" in
+    outlook) ev OFFLINE "opening Outlook to turn on its offline mode"; MSOL_OFFLINE_CHECK=off cmd_launch outlook ;;
+    status)
+      local dir; dir="$(sync_dir)"
+      echo "Network: $(connectivity)"
+      echo
+      echo "Works offline, after one step:"
+      echo "  Outlook and Calendar: turn on Outlook's offline mode once, while online:"
+      echo "    Outlook → Settings (gear icon) → General → Offline → turn on offline mode."
+      echo "    Recent mail, calendar and contacts are then kept in msol's Edge profile"
+      echo "    ($MSOL_PROFILE_DIR), and mail you write offline is sent when you're back."
+      echo "    Microsoft offers this for work and school accounts. Open Outlook: msol offline outlook"
+      if od_signed_in; then
+        echo "  OneDrive files: synced to $dir ($(sync_mode_text))."
+        echo "    Open them in a desktop app (LibreOffice, ...) while offline."
+      else
+        echo "  OneDrive files: not synced to this computer. Set it up: msol sync setup"
+      fi
+      echo
+      echo "Needs a network: Word, Excel, PowerPoint, OneNote, Teams and the other web apps."
+      if [[ "$MSOL_OFFLINE_CHECK" == on ]]; then
+        echo "  Opening one offline tells you so and offers your OneDrive folder instead"
+        echo "  (turn off: MSOL_OFFLINE_CHECK=off in $CONF)."
+      fi ;;
+    *) die "usage: msol offline [status|outlook]" ;;
+  esac
+}
+
+# ---- OneDrive sync: your files on this computer, also offline ----------------------
+# Sets up the OneDrive Client for Linux (github.com/abraunegg/onedrive) and, for a
+# tray icon, OneDriveGUI (github.com/bpozdena/OneDriveGUI). msol only sets them up:
+# the client keeps its settings in ~/.config/onedrive, the GUI in ~/.config/onedrive-gui.
+OD_CONF="${XDG_CONFIG_HOME:-$HOME/.config}/onedrive"        # the client's own default
+ONEDRIVE_OBS="https://download.opensuse.org/repositories/home:/npreining:/debian-ubuntu-onedrive"
+ONEDRIVEGUI_API="https://api.github.com/repos/bpozdena/OneDriveGUI/releases/latest"
+ONEDRIVEGUI_APP="$MSOL_ONEDRIVEGUI_DIR/current.AppImage"
+ONEDRIVEGUI_AUTOSTART="${XDG_CONFIG_HOME:-$HOME/.config}/autostart/msol-onedrivegui.desktop"
+ONEDRIVEGUI_DESKTOP="$MSOL_DESKTOP_DIR/msol-onedrivegui.desktop"
+OD_RESPONSE_PREFIX="https://login.microsoftonline.com/common/oauth2/nativeclient?"
+
+od_installed() { command -v onedrive >/dev/null; }
+od_version() { onedrive --version 2>/dev/null | awk '{ print $2; exit }' || true; }
+od_signed_in() { [[ -s "$OD_CONF/refresh_token" ]]; }
+od_synced() { [[ -f "$OD_CONF/items.sqlite3" ]]; }   # synced before: folder changes now need a resync
+od_unit() { systemctl --user cat onedrive.service >/dev/null 2>&1; }
+od_service_enabled() { [[ "$(systemctl --user is-enabled onedrive.service 2>/dev/null || true)" == enabled ]]; }
+od_service_active() { systemctl --user is-active --quiet onedrive.service 2>/dev/null; }
+odgui_version() { # version of the installed OneDriveGUI, or nothing
+  [[ -L "$ONEDRIVEGUI_APP" ]] || return 0
+  local f; f="$(basename "$(readlink "$ONEDRIVEGUI_APP")")"; f="${f#OneDriveGUI-}"; echo "${f%%-*}"
+}
+
+sync_dir() { # the client's sync folder (sync_dir in its config), default ~/OneDrive
+  local d=""
+  [[ -f "$OD_CONF/config" ]] &&
+    d="$(sed -n 's/^[[:space:]]*sync_dir[[:space:]]*=[[:space:]]*"\(.*\)".*/\1/p' "$OD_CONF/config" | tail -1)"
+  d="${d:-~/OneDrive}"
+  echo "${d/#\~/$HOME}"
+}
+
+sync_mode() { # service | gui | manual
+  if od_service_enabled; then echo service
+  elif [[ -f "$ONEDRIVEGUI_AUTOSTART" ]]; then echo gui
+  else echo manual; fi
+}
+
+sync_mode_text() {
+  case "$(sync_mode)" in
+    service) echo "kept in sync in the background" ;;
+    gui)     echo "kept in sync by OneDriveGUI" ;;
+    *)       echo "synced when you run 'msol sync now'" ;;
+  esac
+}
+
+od_set_option() { # od_set_option <key> <value>: set one option in the client's config, keep the rest
+  local f="$OD_CONF/config" tmp
+  mkdir -p "$OD_CONF"
+  [[ -f "$f" ]] || printf '# OneDrive Client for Linux settings (see: onedrive --help). msol sets sync_dir.\n' > "$f"
+  tmp="$(mktemp "$f.XXXXXX")"
+  awk -v k="$1" -v v="$2" '
+    $0 ~ "^[[:space:]]*" k "[[:space:]]*=" { if (!done) print k " = \"" v "\""; done = 1; next }
+    { print }
+    END { if (!done) print k " = \"" v "\"" }' "$f" > "$tmp"
+  mv -f "$tmp" "$f"
+}
+
+as_root() { # sudo in a terminal, pkexec (a password dialog) otherwise; MSOL_ROOT overrides
+  if [[ -n "${MSOL_ROOT:-}" ]]; then local r; read -ra r <<<"$MSOL_ROOT"; "${r[@]}" "$@"
+  elif [[ -t 0 ]]; then sudo "$@"
+  else pkexec "$@"; fi
+}
+
+obs_dist() ( # this system's folder in the openSUSE Build Service repository, e.g. xUbuntu_24.04
+  ID="" ID_LIKE="" VERSION_ID="" UBUNTU_CODENAME=""
+  # shellcheck source=/dev/null
+  . "${MSOL_OS_RELEASE:-/etc/os-release}"
+  case "$ID" in
+    debian) echo "Debian_${VERSION_ID:-Testing}"; exit 0 ;;
+    ubuntu) echo "xUbuntu_$VERSION_ID"; exit 0 ;;
+  esac
+  case "$UBUNTU_CODENAME" in   # Ubuntu-based (Kubuntu, KDE neon, Mint, ...): its Ubuntu release
+    jammy) echo xUbuntu_22.04 ;; noble) echo xUbuntu_24.04 ;; plucky) echo xUbuntu_25.04 ;;
+    questing) echo xUbuntu_25.10 ;; resolute) echo xUbuntu_26.04 ;;
+    *) [[ " $ID_LIKE " == *" ubuntu "* && "$VERSION_ID" =~ ^[0-9]+\.[0-9]+$ ]] && echo "xUbuntu_$VERSION_ID" ;;
+  esac
+  exit 0
+)
+
+# Installs the OneDrive client from its maintainers' repository on the openSUSE
+# Build Service (what the client's own install guide recommends: the Debian and
+# Ubuntu packages are often years old), or else your distribution's package.
+cmd_sync_install_client() { # install-client [--yes]
+  local yes="" a
+  [[ "${1:-}" == --yes ]] && yes=1
+  if od_installed; then echo "The OneDrive client is already installed ($(od_version))."; return 0; fi
+  command -v apt-get >/dev/null ||
+    die "msol can install the OneDrive client only on Debian and Ubuntu. Install 'onedrive' (github.com/abraunegg/onedrive) another way, then run: msol sync setup"
+
+  local work dist="" url="" script
+  mkdir -p "${XDG_CACHE_HOME:-$HOME/.cache}"
+  work="$(mktemp -d "${XDG_CACHE_HOME:-$HOME/.cache}/msol-onedrive.XXXXXX")"
+  trap 'rm -rf "$work"; trap - RETURN' RETURN
+  if grep -rqs npreining /etc/apt/sources.list /etc/apt/sources.list.d/; then
+    echo "The OneDrive client's repository is already set up; installing the 'onedrive' package."
+    script='set -e; apt-get update; apt-get install -y onedrive'
+  else
+    dist="$(obs_dist)"
+    [[ -n "$dist" ]] && url="$ONEDRIVE_OBS/$dist/"
+    if [[ -n "$url" ]] && curl -fsSL --max-time 30 "${url}Release.key" -o "$work/Release.key" &&
+       curl -fsSI --max-time 30 "${url}Release" >/dev/null; then
+      echo "This adds the OneDrive client's repository and installs the 'onedrive' package (needs administrator rights):"
+      echo "  repository: $url"
+      echo "  signing key (saved as /etc/apt/keyrings/onedrive-obs.asc):"
+      gpg --show-keys --with-fingerprint "$work/Release.key" 2>/dev/null | sed 's/^/    /'
+      script='set -e
+install -d -m 0755 /etc/apt/keyrings
+install -m 0644 "$1" /etc/apt/keyrings/onedrive-obs.asc
+printf "%s\n" "Types: deb" "URIs: $2" "Suites: ./" "Signed-By: /etc/apt/keyrings/onedrive-obs.asc" > /etc/apt/sources.list.d/onedrive-obs.sources
+apt-get update
+apt-get install -y onedrive'
+    elif apt-cache show onedrive >/dev/null 2>&1; then
+      echo "The OneDrive client's own repository has no packages for this system${dist:+ ($dist)}."
+      echo "Installing your distribution's 'onedrive' package instead. It may be an older version;"
+      echo "if syncing fails, see https://github.com/abraunegg/onedrive/blob/master/docs/install.md"
+      script='set -e; apt-get install -y onedrive'
+    else
+      die "no OneDrive client package found for this system. See https://github.com/abraunegg/onedrive/blob/master/docs/install.md"
+    fi
+  fi
+  if [[ -z "$yes" ]]; then
+    read -r -p "Continue? [Y/n] " a
+    [[ -z "$a" || "$a" == [yY]* ]] || { echo "Cancelled, nothing changed."; return 1; }
+  fi
+  ev ONEDRIVE "installing the OneDrive client${url:+ from $url}"
+  as_root /bin/sh -c "$script" sh "$work/Release.key" "$url" || die "installing the OneDrive client failed"
+  od_installed || die "the 'onedrive' package was installed, but the onedrive command is missing"
+  echo "Installed the OneDrive client ($(od_version))."
+}
+
+# The sign-in page the client wrote to <file>, if it is Microsoft's; opened in msol's Edge.
+cmd_sync_signin_page() { # signin-page <file>
+  local url
+  url="$(head -c 4096 "${1:?usage: msol sync signin-page <file>}" 2>/dev/null | head -1)" || true
+  [[ "$url" =~ ^https://login\.microsoftonline\.com/[^[:space:]]+$ ]] || die "not a Microsoft sign-in address in $1"
+  ev ONEDRIVE "sign-in page opened from $(caller)"
+  "$SELF" signin --browser "$url"
+}
+
+valid_response() { # the address Microsoft sends you to after signing in
+  [[ "$1" == "$OD_RESPONSE_PREFIX"*code=* && "$1" != *[[:space:]]* ]]
+}
+
+# Signs the client in. Microsoft's page ends on a blank page whose address
+# (…/nativeclient?code=…) the client needs: you paste it here. The launcher's
+# wizard uses --files: the client writes the sign-in address to <url file> and
+# waits for the blank page's address in <response file>.
+cmd_sync_signin() { # signin | signin --files <url file> <response file>
+  od_installed || die "the OneDrive client is not installed. Install it: msol sync install-client"
+  if [[ "${1:-}" == --files ]]; then
+    [[ -n "${2:-}" && -n "${3:-}" && "$2$3" != *:* ]] || die "usage: msol sync signin --files <url file> <response file>"
+    ev ONEDRIVE "sign-in started from $(caller)"
+    exec onedrive --auth-files "$2:$3" --display-quota
+  fi
+  if od_signed_in; then
+    echo "Already signed in to OneDrive. (Another account: run 'onedrive --logout' first.)"; return 0
+  fi
+  [[ -t 0 ]] || die "msol sync signin asks for input: run it in a terminal, or use the Microsoft 365 Launcher (Work offline…)"
+  local work pid resp n
+  work="$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/msol-onedrive.XXXXXX")"
+  [[ "$work" != *:* ]] || die "temporary folder name contains ':' ($work)"
+  trap 'rm -rf "$work"; trap - RETURN' RETURN
+  ev ONEDRIVE "sign-in started from $(caller)"
+  onedrive --auth-files "$work/url:$work/response" --display-quota >"$work/log" 2>&1 &
+  pid=$!
+  for n in $(seq 120); do
+    [[ -s "$work/url" ]] && break
+    kill -0 "$pid" 2>/dev/null || { cat "$work/log" >&2; die "the OneDrive client stopped before the sign-in"; }
+    sleep 0.5
+  done
+  [[ -s "$work/url" ]] || { kill "$pid" 2>/dev/null; die "the OneDrive client did not start the sign-in (no network?)"; }
+  echo "A browser window opens with Microsoft's sign-in page (in msol's Edge, so your account is offered)."
+  echo "  1. Sign in and accept what the OneDrive client asks for."
+  echo "  2. You end on a blank page. Copy its whole address from the address bar."
+  echo "If no window opens, open this address yourself:"
+  echo "  $(cat "$work/url")"
+  ( cmd_sync_signin_page "$work/url" ) </dev/null >/dev/null 2>&1 &
+  for n in 1 2 3; do
+    read -r -p "Paste the blank page's address: " resp
+    valid_response "$resp" && break
+    echo "That isn't it: the address starts with $OD_RESPONSE_PREFIX and has code= in it."
+    resp=""; (( n < 3 )) || { kill "$pid" 2>/dev/null; die "sign-in cancelled"; }
+  done
+  printf '%s\n' "$resp" > "$work/response.tmp" && mv "$work/response.tmp" "$work/response"
+  wait "$pid" || { cat "$work/log" >&2; die "the OneDrive sign-in failed"; }
+  od_signed_in || die "the OneDrive client did not save the sign-in"
+  ev ONEDRIVE "signed in"
+  echo "Signed in to OneDrive."
+}
+
+cmd_sync_folder() { # folder [<dir>]: show or set the sync folder (before the first sync)
+  [[ -n "${1:-}" ]] || { sync_dir; return 0; }
+  local dir="$1"
+  dir="${dir/#\~/$HOME}"; [[ "$dir" == /* ]] || dir="$PWD/$dir"
+  dir="${dir%/}"
+  [[ "$dir" != *[\"\\$'\n']* ]] || die 'the folder name cannot contain ", \ or a line break'
+  [[ "$dir" == "$(sync_dir)" ]] && { echo "$dir"; return 0; }
+  od_synced && die "OneDrive already syncs to $(sync_dir). Moving it needs a full resync of the client (see: onedrive --help, --resync)."
+  od_set_option sync_dir "$dir"
+  ev ONEDRIVE "sync folder: $dir"
+  echo "$dir"
+}
+
+# Which OneDrive folders to download: all, or only the named top-level folders
+# (the client's sync_list). Only before the first sync: later it needs a resync.
+cmd_sync_folders() { # folders [all | <folder>...]
+  local f="$OD_CONF/sync_list" name
+  if [[ $# -eq 0 ]]; then
+    if [[ -s "$f" ]]; then grep -v '^[[:space:]]*\(#\|$\)' "$f"; else echo all; fi
+    return 0
+  fi
+  od_synced && die "OneDrive has already synced. Changing which folders sync needs a full resync of the client (see: onedrive --help, --resync)."
+  if [[ "$1" == all && $# -eq 1 ]]; then
+    rm -f "$f"; ev ONEDRIVE "sync all folders"; echo all; return 0
+  fi
+  mkdir -p "$OD_CONF"
+  { echo "# Folders the OneDrive client syncs (written by 'msol sync folders')."
+    for name in "$@"; do
+      name="${name#"${name%%[![:space:]]*}"}"; name="${name%"${name##*[![:space:]]}"}"   # trim
+      name="${name#/}"; name="${name%/}"
+      [[ -n "$name" ]] || continue
+      [[ "$name" != *$'\n'* && "$name" != !* ]] || die "invalid folder name: $name"
+      echo "/$name/"
+    done; } > "$f"
+  ev ONEDRIVE "sync only: $*"
+  grep -v '^#' "$f"
+}
+
+odgui_running() { pgrep -f "$MSOL_ONEDRIVEGUI_DIR/" >/dev/null; }
+
+cmd_sync_mode() { # mode service|gui|manual
+  case "${1:-}" in
+    service)
+      od_signed_in || die "sign in first: msol sync signin"
+      od_unit || die "this OneDrive client has no systemd service (onedrive.service); use 'gui' or 'manual'"
+      rm -f "$ONEDRIVEGUI_AUTOSTART"
+      odgui_running && pkill -f "$MSOL_ONEDRIVEGUI_DIR/" || true   # it runs its own sync
+      mkdir -p "$(sync_dir)"
+      systemctl --user enable --now onedrive.service
+      echo "OneDrive now syncs in the background, also after you log in again." ;;
+    gui)
+      [[ -x "$ONEDRIVEGUI_APP" ]] || die "OneDriveGUI is not installed. Install it: msol sync gui-install"
+      od_unit && systemctl --user disable --now onedrive.service 2>/dev/null || true
+      mkdir -p "${ONEDRIVEGUI_AUTOSTART%/*}"
+      cat > "$ONEDRIVEGUI_AUTOSTART" <<DESKTOP
+[Desktop Entry]
+Type=Application
+Name=OneDriveGUI (msol)
+Comment=OneDrive sync with a tray icon, started at login
+Exec="$SELF" sync gui
+Icon=folder-cloud
+Terminal=false
+X-MSOL=true
+X-GNOME-Autostart-enabled=true
+DESKTOP
+      odgui_running || ( "$SELF" sync gui ) </dev/null >/dev/null 2>&1 &
+      echo "OneDriveGUI now syncs OneDrive and starts at login (tray icon)." ;;
+    manual)
+      od_unit && systemctl --user disable --now onedrive.service 2>/dev/null || true
+      rm -f "$ONEDRIVEGUI_AUTOSTART"
+      echo "OneDrive syncs only when you run: msol sync now" ;;
+    *) die "usage: msol sync mode service|gui|manual" ;;
+  esac
+  ev ONEDRIVE "mode $1"
+}
+
+cmd_sync_now() {
+  od_signed_in || die "not signed in to OneDrive: msol sync setup"
+  od_service_active && die "OneDrive already syncs in the background (msol sync mode manual to stop that)"
+  odgui_running && die "OneDriveGUI is syncing OneDrive; use its tray icon"
+  mkdir -p "$(sync_dir)"
+  ev ONEDRIVE "sync now from $(caller)"
+  exec onedrive --sync
+}
+
+# Downloads the newest OneDriveGUI AppImage from its GitHub releases and checks
+# it against the SHA-256 GitHub publishes for the file. Kept in
+# $MSOL_ONEDRIVEGUI_DIR, with a menu entry; no root needed.
+cmd_sync_gui_install() {
+  [[ "$(uname -m)" == x86_64 ]] || die "OneDriveGUI is only published for x86_64"
+  od_installed || die "OneDriveGUI needs the OneDrive client: msol sync install-client"
+  local work tag name dl sha
+  mkdir -p "${XDG_CACHE_HOME:-$HOME/.cache}"
+  work="$(mktemp -d "${XDG_CACHE_HOME:-$HOME/.cache}/msol-odgui.XXXXXX")"
+  trap 'rm -rf "$work"; trap - RETURN' RETURN
+  echo "Looking up the newest OneDriveGUI release:"
+  echo "  $ONEDRIVEGUI_API"
+  curl -fsSL -H 'Accept: application/vnd.github+json' "$ONEDRIVEGUI_API" -o "$work/release.json" ||
+    die "could not reach GitHub"
+  read -r tag name dl sha < <(python3 - "$work/release.json" <<'PY'
+import json, re, sys
+r = json.load(open(sys.argv[1]))
+for a in r.get("assets", []):
+    if re.fullmatch(r"OneDriveGUI-[0-9][0-9A-Za-z.+-]*-x86_64\.AppImage", a.get("name", "")):
+        print(r.get("tag_name", "-"), a["name"], a["browser_download_url"], (a.get("digest") or "-").removeprefix("sha256:"))
+        break
+PY
+  ) || true
+  [[ -n "${dl:-}" ]] || die "no OneDriveGUI AppImage found in the latest release"
+  [[ "$dl" == https://github.com/* ]] || die "unexpected download address: $dl"
+  [[ "$sha" =~ ^[0-9a-f]{64}$ ]] || die "GitHub publishes no SHA-256 for $name, so it can't be checked; not installing it"
+  if [[ "$(readlink "$ONEDRIVEGUI_APP" 2>/dev/null || true)" == "$name" ]]; then
+    echo "OneDriveGUI $tag is already installed and current."
+  else
+    echo "Downloading $name from:"
+    echo "  $dl"
+    curl -fL --progress-bar "$dl" -o "$work/app"
+    [[ "$(sha256sum "$work/app" | cut -d' ' -f1)" == "$sha" ]] || die "checksum mismatch: the download is not the published file"
+    echo "  checksum OK"
+    mkdir -p "$MSOL_ONEDRIVEGUI_DIR"
+    install -m 0755 "$work/app" "$MSOL_ONEDRIVEGUI_DIR/$name"
+    ln -sfn "$name" "$ONEDRIVEGUI_APP"
+    ev ONEDRIVE "installed OneDriveGUI $tag"
+    echo "Installed OneDriveGUI $tag in $MSOL_ONEDRIVEGUI_DIR."
+  fi
+  mkdir -p "$MSOL_DESKTOP_DIR"
+  write_desktop "$ONEDRIVEGUI_DESKTOP" "OneDriveGUI" "OneDrive sync status and settings" \
+    "\"$SELF\" sync gui" "folder-cloud" "OneDriveGUI"
+}
+
+cmd_sync_gui() { # run OneDriveGUI
+  [[ -x "$ONEDRIVEGUI_APP" ]] || die "OneDriveGUI is not installed. Install it: msol sync gui-install"
+  # AppImages need FUSE 2; without it, unpack to a temporary folder and run from there.
+  ldconfig -p 2>/dev/null | grep -q 'libfuse\.so\.2' || export APPIMAGE_EXTRACT_AND_RUN=1
+  exec "$ONEDRIVEGUI_APP" "$@"
+}
+
+cmd_sync_status() { # key: value lines (the launcher reads them)
+  echo "client:    $(od_installed && od_version || echo missing)"
+  echo "signed-in: $(od_signed_in && echo yes || echo no)"
+  echo "folder:    $(sync_dir)"
+  echo "only:      $(cmd_sync_folders | paste -sd, -)"
+  echo "synced:    $(od_synced && echo yes || echo no)"
+  echo "mode:      $(sync_mode)"
+  echo "service:   $(od_unit && { od_service_active && echo running || echo stopped; } || echo missing)"
+  echo "gui:       $(v="$(odgui_version)"; echo "${v:-missing}")"
+}
+
+# Guided setup in the terminal. The launcher has the same steps as a dialog
+# (Work offline… → Set up OneDrive sync…).
+cmd_sync_setup() {
+  [[ -t 0 ]] || die "msol sync setup asks questions: run it in a terminal, or use the Microsoft 365 Launcher (Work offline…)"
+  local a m f parts=()
+  step() { printf '\n\033[1m%s\033[0m\n' "$*"; }
+  step "OneDrive sync: your OneDrive files on this computer, also when you're offline"
+  echo "This sets up the OneDrive Client for Linux (github.com/abraunegg/onedrive), which keeps"
+  echo "a folder on this computer in sync with your OneDrive, and if you like OneDriveGUI, a tray"
+  echo "icon for it. Your files then open in desktop apps (LibreOffice, ...) without a network."
+
+  step "Step 1 of 4: the OneDrive client"
+  if od_installed; then echo "Installed ($(od_version))."
+  else
+    echo "Not installed."
+    cmd_sync_install_client || { echo "Stopped. Run 'msol sync setup' again any time."; return 1; }
+  fi
+
+  step "Step 2 of 4: sign in to OneDrive"
+  if od_signed_in; then echo "Already signed in."; else cmd_sync_signin; fi
+
+  step "Step 3 of 4: where, and what to sync"
+  if od_synced; then
+    echo "Syncs to $(sync_dir), folders: $(cmd_sync_folders | paste -sd, -)."
+    echo "(Already synced before: changing these needs a full resync of the client.)"
+  else
+    read -r -p "Folder for your OneDrive files [$(sync_dir)]: " f
+    [[ -z "$f" ]] || cmd_sync_folder "$f" >/dev/null
+    echo "By default all of your OneDrive is downloaded. To save space, name only the folders you need."
+    read -r -p "Only these folders (comma separated, Enter = everything): " f
+    if [[ -n "$f" ]]; then IFS=',' read -ra parts <<<"$f"; cmd_sync_folders "${parts[@]}" >/dev/null
+    else cmd_sync_folders all >/dev/null; fi
+  fi
+
+  step "Step 4 of 4: keep it in sync"
+  echo "  1) In the background, from login (a systemd user service). Recommended."
+  echo "  2) With OneDriveGUI: a tray icon that shows sync progress (downloads its AppImage from GitHub)."
+  echo "  3) Only when I run 'msol sync now'."
+  m="$(sync_mode)"; case "$m" in service) a=1 ;; gui) a=2 ;; *) a=1 ;; esac
+  read -r -p "Choose [$a]: " m
+  case "${m:-$a}" in
+    1) cmd_sync_mode service ;;
+    2) cmd_sync_gui_install && cmd_sync_mode gui ;;
+    3) cmd_sync_mode manual ;;
+    *) echo "Unknown choice; nothing changed. Set it later: msol sync mode service|gui|manual" ;;
+  esac
+  (( ${#parts[@]} )) || od_synced || echo "The first sync downloads your files; that can take a while."
+
+  step "Done"
+  echo "Your OneDrive files: $(sync_dir) ($(sync_mode_text))."
+  echo "Open the folder: msol sync open. What else works offline: msol offline"
+}
+
+cmd_sync() {
+  case "${1:-status}" in
+    status)         cmd_sync_status ;;
+    setup)          cmd_sync_setup ;;
+    install-client) shift; cmd_sync_install_client "$@" ;;
+    signin)         shift; cmd_sync_signin "$@" ;;
+    signin-page)    shift; cmd_sync_signin_page "$@" ;;
+    folder)         shift; cmd_sync_folder "$@" ;;
+    folders)        shift; cmd_sync_folders "$@" ;;
+    mode)           shift; cmd_sync_mode "$@" ;;
+    now)            cmd_sync_now ;;
+    open)           local d; d="$(sync_dir)"; [[ -d "$d" ]] || die "$d does not exist yet: msol sync setup"
+                    exec xdg-open "$d" ;;
+    gui-install)    cmd_sync_gui_install ;;
+    gui)            shift; cmd_sync_gui "$@" ;;
+    *) die "usage: msol sync [status|setup|install-client|signin|folder|folders|mode|now|open|gui-install|gui]" ;;
+  esac
+}
+
 cmd_engine() {
   echo "engine:  $MSOL_ENGINE"
   echo "setting: $MSOL_ENGINE_SETTING"
@@ -775,6 +1281,8 @@ case "${1:-}" in
   open-url)  shift; cmd_open_url "$@" ;;
   open)      shift; cmd_open "$@" ;;
   onedrive)  shift; cmd_onedrive "$@" ;;
+  sync)      shift; cmd_sync "$@" ;;
+  offline)   shift; cmd_offline "$@" ;;
   log)      shift; cmd_log "$@" ;;
   ids)       cmd_ids ;;
   enable)    shift; cmd_set_enabled on "$@" ;;
@@ -801,6 +1309,20 @@ Usage: msol <command>
   open <file>    edit a local .docx/.xlsx/.pptx/... in Word, Excel or PowerPoint for the web:
                  offers to copy it to OneDrive first (also in "Open with" in the file manager)
   onedrive status|disconnect  automatic uploads for 'open' (needs MSOL_GRAPH_CLIENT_ID)
+  offline [status]  what works without a network, and how to turn it on
+  offline outlook   open Outlook, to turn on its offline mode (Settings → General → Offline)
+  sync setup     guided setup of OneDrive sync: your files on this computer, also offline
+                 (OneDrive Client for Linux, optionally OneDriveGUI for a tray icon)
+  sync [status]  show the OneDrive sync setup
+  sync install-client  install the OneDrive client (its maintainers' repository; needs sudo)
+  sync signin    sign the OneDrive client in (opens Microsoft's page in msol's Edge)
+  sync folder [dir]    show or set the sync folder (default ~/OneDrive; before the first sync)
+  sync folders [all|<folder>..]  sync everything, or only these top-level folders
+  sync mode service|gui|manual   sync in the background, with OneDriveGUI, or only on 'sync now'
+  sync now       sync once, in the terminal
+  sync open      open the synced folder
+  sync gui-install     download (and verify) the newest OneDriveGUI AppImage
+  sync gui       start OneDriveGUI
   list           show all apps, their group, and which ones are shown
   enable <x>..   show apps: an id, a group (e.g. 'Power Platform'), 'all' or 'defaults'
   disable <x>..  hide apps the same way

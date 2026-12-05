@@ -179,5 +179,153 @@ class EdgeBanner(QtCase):
         me.edge_check.assert_not_called()
 
 
+FRESH = {"client": "missing", "signed-in": "no", "folder": "/home/u/OneDrive", "only": "all",
+         "synced": "no", "mode": "manual", "service": "missing", "gui": "missing"}
+READY = {**FRESH, "client": "v2.5.12", "signed-in": "yes", "service": "stopped"}
+
+
+@unittest.skipIf(launcher is None, "PyQt6 is not installed")
+class Helpers(unittest.TestCase):
+    def test_valid_response(self):
+        ok = "https://login.microsoftonline.com/common/oauth2/nativeclient?code=M.abc&state=1"
+        self.assertTrue(launcher.valid_response(ok))
+        for bad in ("", "https://login.microsoftonline.com/common/oauth2/nativeclient?error=x",
+                    "https://evil.example/common/oauth2/nativeclient?code=1", ok + " more"):
+            self.assertFalse(launcher.valid_response(bad), bad)
+
+    def test_connectivity(self):
+        for out, want in (("full\n", "online"), ("none\n", "offline"), ("limited\n", "unknown")):
+            with mock.patch.object(launcher.subprocess, "run", return_value=mock.Mock(stdout=out)):
+                self.assertEqual(launcher.connectivity(), want)
+        with mock.patch.object(launcher.subprocess, "run", side_effect=FileNotFoundError):
+            self.assertEqual(launcher.connectivity(), "unknown")
+
+    def test_sync_status_parses_key_value_lines(self):
+        out = "client:    v2.5.12\nfolder:    /home/u/One Drive\nonly:      /Documents/,/Work/\n"
+        with mock.patch.object(launcher.subprocess, "run", return_value=mock.Mock(stdout=out)):
+            s = launcher.sync_status()
+        self.assertEqual(s, {"client": "v2.5.12", "folder": "/home/u/One Drive", "only": "/Documents/,/Work/"})
+
+
+class OneDriveSetup(QtCase):
+    def make(self, status):
+        with mock.patch.object(launcher, "sync_status", return_value=dict(status)):
+            dlg = launcher.OneDriveSetupDialog()
+        self.addCleanup(dlg.deleteLater)
+        return dlg
+
+    def test_starts_at_the_first_open_step(self):
+        self.assertEqual(self.make(FRESH).stack.currentIndex(), launcher.OneDriveSetupDialog.CLIENT)
+        self.assertEqual(self.make({**FRESH, "client": "v1"}).stack.currentIndex(),
+                         launcher.OneDriveSetupDialog.SIGNIN)
+        self.assertEqual(self.make(READY).stack.currentIndex(), launcher.OneDriveSetupDialog.WHAT)
+
+    def test_install_runs_install_client_and_moves_on(self):
+        dlg = self.make(FRESH)
+        with mock.patch.object(dlg, "_run", return_value=0) as run, \
+                mock.patch.object(launcher, "sync_status", return_value={**FRESH, "client": "v1"}):
+            dlg._install_client()
+        self.assertEqual(run.call_args[0][0], ["sync", "install-client", "--yes"])
+        self.assertEqual(dlg.stack.currentIndex(), dlg.SIGNIN)
+
+    def test_failed_install_stays(self):
+        dlg = self.make(FRESH)
+        with mock.patch.object(dlg, "_run", return_value=1):
+            dlg._install_client()
+        self.assertEqual(dlg.stack.currentIndex(), dlg.CLIENT)
+        self.assertIn("could not be installed", dlg.client_text.text())
+
+    def test_sign_in_shows_the_page_and_sends_the_response(self):
+        dlg = self.make({**FRESH, "client": "v1"})
+        with mock.patch.object(launcher.QProcess, "start") as start, mock.patch.object(launcher, "run_msol") as run:
+            dlg._signin_button()
+            args = start.call_args[0][1]
+            self.assertEqual(args[:3], ["sync", "signin", "--files"])
+            Path(args[3]).write_text("https://login.microsoftonline.com/authorize?x\n")
+            dlg._poll_signin()
+        run.assert_called_once_with("sync", "signin-page", args[3])
+        self.assertFalse(dlg.signin_btn.isEnabled())
+        dlg.response.setText("https://login.microsoftonline.com/common/oauth2/nativeclient?code=abc")
+        self.assertTrue(dlg.signin_btn.isEnabled())
+        dlg._signin_button()
+        self.assertEqual(Path(args[4]).read_text().strip(), dlg.response.text())
+        with mock.patch.object(launcher, "sync_status", return_value=READY), \
+                mock.patch.object(launcher.subprocess, "run"):
+            dlg._signin_finished(0)
+        self.assertEqual(dlg.stack.currentIndex(), dlg.WHAT)
+        self.assertFalse(Path(args[3]).parent.exists())     # temporary files removed
+
+    def test_failed_sign_in_offers_a_retry(self):
+        dlg = self.make({**FRESH, "client": "v1"})
+        with mock.patch.object(launcher.QProcess, "start"):
+            dlg._signin_button()
+        with mock.patch.object(launcher, "sync_status", return_value={**FRESH, "client": "v1"}):
+            dlg._signin_finished(1)
+        self.assertEqual(dlg.stack.currentIndex(), dlg.SIGNIN)
+        self.assertIn("didn't finish", dlg.signin_note.text())
+        self.assertEqual(dlg.signin_btn.text(), "Start sign-in")
+
+    def test_what_saves_folder_and_folders(self):
+        dlg = self.make(READY)
+        dlg.folder.setText("/data/OneDrive")
+        dlg.some_folders.setChecked(True)
+        dlg.only.setPlainText("Documents\n\n Work \n")
+        with mock.patch.object(dlg, "_run", return_value=0) as run, \
+                mock.patch.object(launcher, "sync_status", return_value=READY):
+            dlg._save_what()
+        self.assertEqual([c[0][0] for c in run.call_args_list],
+                         [["sync", "folder", "/data/OneDrive"], ["sync", "folders", "Documents", "Work"]])
+        self.assertEqual(dlg.stack.currentIndex(), dlg.MODE)
+
+    def test_what_is_read_only_after_the_first_sync(self):
+        dlg = self.make({**READY, "synced": "yes"})
+        self.assertFalse(dlg.folder.isEnabled())
+        with mock.patch.object(dlg, "_run") as run:
+            dlg._save_what()
+        run.assert_not_called()
+
+    def test_gui_mode_installs_onedrivegui_first(self):
+        dlg = self.make(READY)
+        with mock.patch.object(launcher, "sync_status", return_value=READY):
+            dlg._go(dlg.MODE)
+        dlg.mode_gui.setChecked(True)
+        with mock.patch.object(dlg, "_run", return_value=0) as run, \
+                mock.patch.object(launcher, "sync_status", return_value={**READY, "mode": "gui"}):
+            dlg._save_mode()
+        self.assertEqual([c[0][0] for c in run.call_args_list], [["sync", "gui-install"], ["sync", "mode", "gui"]])
+        self.assertEqual(dlg.stack.currentIndex(), dlg.DONE)
+
+    def test_service_mode_off_without_a_service(self):
+        status = {**READY, "service": "missing"}
+        dlg = self.make(status)
+        with mock.patch.object(launcher, "sync_status", return_value=status):
+            dlg._go(dlg.MODE)
+        self.assertFalse(dlg.mode_service.isEnabled())
+        self.assertTrue(dlg.mode_manual.isChecked())
+
+
+class Offline(QtCase):
+    def make(self, status, net="online"):
+        with mock.patch.object(launcher, "sync_status", return_value=status), \
+                mock.patch.object(launcher, "connectivity", return_value=net):
+            dlg = launcher.OfflineDialog()
+        self.addCleanup(dlg.deleteLater)
+        return dlg
+
+    def test_not_set_up(self):
+        dlg = self.make(FRESH, "offline")
+        self.assertIn("offline", dlg.net.text())
+        self.assertIn("Not synced", dlg.files_text.text())
+        self.assertEqual(dlg.setup_btn.text(), "Set up OneDrive sync…")
+        self.assertTrue(dlg.open_btn.isHidden())
+
+    def test_set_up(self):
+        dlg = self.make({**READY, "mode": "service", "gui": "2.4.0", "folder": "/"})
+        self.assertIn("in the background", dlg.files_text.text())
+        self.assertEqual(dlg.setup_btn.text(), "Change OneDrive sync…")
+        self.assertFalse(dlg.open_btn.isHidden())
+        self.assertFalse(dlg.gui_btn.isHidden())
+
+
 if __name__ == "__main__":
     unittest.main()
