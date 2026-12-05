@@ -973,6 +973,15 @@ apt-get install -y onedrive'
   echo "Installed the OneDrive client ($(od_version))."
 }
 
+# The sign-in page the client wrote to <file>, if it is Microsoft's; opened in msol's Edge.
+cmd_sync_signin_page() { # signin-page <file>
+  local url
+  url="$(head -c 4096 "${1:?usage: msol sync signin-page <file>}" 2>/dev/null | head -1)" || true
+  [[ "$url" =~ ^https://login\.microsoftonline\.com/[^[:space:]]+$ ]] || die "not a Microsoft sign-in address in $1"
+  ev ONEDRIVE "sign-in page opened from $(caller)"
+  "$SELF" signin --browser "$url"
+}
+
 valid_response() { # the address Microsoft sends you to after signing in
   [[ "$1" == "$OD_RESPONSE_PREFIX"*code=* && "$1" != *[[:space:]]* ]]
 }
@@ -1010,7 +1019,7 @@ cmd_sync_signin() { # signin | signin --files <url file> <response file>
   echo "  2. You end on a blank page. Copy its whole address from the address bar."
   echo "If no window opens, open this address yourself:"
   echo "  $(cat "$work/url")"
-  ( "$SELF" signin --browser "$(cat "$work/url")" ) </dev/null >/dev/null 2>&1 &
+  ( cmd_sync_signin_page "$work/url" ) </dev/null >/dev/null 2>&1 &
   for n in 1 2 3; do
     read -r -p "Paste the blank page's address: " resp
     valid_response "$resp" && break
@@ -1231,6 +1240,7 @@ cmd_sync() {
     setup)          cmd_sync_setup ;;
     install-client) shift; cmd_sync_install_client "$@" ;;
     signin)         shift; cmd_sync_signin "$@" ;;
+    signin-page)    shift; cmd_sync_signin_page "$@" ;;
     folder)         shift; cmd_sync_folder "$@" ;;
     folders)        shift; cmd_sync_folders "$@" ;;
     mode)           shift; cmd_sync_mode "$@" ;;

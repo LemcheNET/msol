@@ -246,6 +246,18 @@ class SyncSignInFiles(MsolCase):
         self.assertTrue((self.od_conf / "refresh_token").exists())
         self.assertIn("--display-quota", self.calls()[-1])
 
+    def test_signin_page_opens_only_microsoft_addresses(self):
+        page = self.home / "url"
+        page.write_text("https://login.microsoftonline.com/common/oauth2/v2.0/authorize?client_id=x\n")
+        self.assertEqual(self.msol("sync", "signin-page", str(page)).returncode, 0)
+        edge = [c for c in self.calls() if c.startswith("edge ")]
+        self.assertTrue(edge[0].endswith(" https://login.microsoftonline.com/common/oauth2/v2.0/authorize?client_id=x"))
+        for bad in ("--remote-debugging-port=9222", "https://evil.example/x", "https://login.microsoftonline.com/a b"):
+            page.write_text(bad + "\n")
+            (self.home / "calls").unlink(missing_ok=True)
+            self.assertEqual(self.msol("sync", "signin-page", str(page)).returncode, 1, bad)
+            self.assertFalse([c for c in self.calls() if c.startswith("edge")], bad)
+
     def test_rejects_colons_in_file_names(self):
         self.assertEqual(self.msol("sync", "signin", "--files", "/tmp/a:b", "/tmp/c").returncode, 1)
 

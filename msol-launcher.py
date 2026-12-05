@@ -259,6 +259,7 @@ def sync_status() -> dict[str, str]:
 # Where Microsoft's sign-in for the OneDrive client ends: a blank page whose
 # address (with ?code=...) the client needs.
 OD_RESPONSE_PREFIX = "https://login.microsoftonline.com/common/oauth2/nativeclient?"
+START_SIGNIN = "Start sign-in"
 
 
 def valid_response(url: str) -> bool:
@@ -330,7 +331,7 @@ class SignInWizard(QDialog):
         row = QHBoxLayout(); row.addStretch(1)
         cancel = QPushButton("Cancel"); cancel.clicked.connect(self.reject)
         self.close_apps_btn = QPushButton("Close the apps for me"); self.close_apps_btn.clicked.connect(self._close_apps)
-        self.start_btn = QPushButton("Start sign-in"); self.start_btn.setDefault(True); self.start_btn.clicked.connect(self._start)
+        self.start_btn = QPushButton(START_SIGNIN); self.start_btn.setDefault(True); self.start_btn.clicked.connect(self._start)
         row.addWidget(cancel); row.addWidget(self.close_apps_btn); row.addWidget(self.start_btn); v.addLayout(row)
         return w
 
@@ -659,7 +660,7 @@ class OneDriveSetupDialog(QDialog):
         lay = QVBoxLayout(self); lay.setContentsMargins(24, 20, 24, 16); lay.addWidget(self.stack)
         self.proc: QProcess | None = None
         self.auth_dir: tempfile.TemporaryDirectory | None = None
-        self.auth_url = ""
+        self.auth_url = ""       # Microsoft's sign-in page, as the client wrote it (shown, not run)
         self.poll = QTimer(self); self.poll.setInterval(500); self.poll.timeout.connect(self._poll_signin)
         self.status = sync_status()
         self._go(self._first_open_step())
@@ -768,15 +769,15 @@ class OneDriveSetupDialog(QDialog):
         self.signin_note = self._text(""); self.signin_note.setObjectName("subtitle"); v.addWidget(self.signin_note)
         v.addStretch(1)
         self.reopen_btn = QPushButton("Open the sign-in page again")
-        self.reopen_btn.clicked.connect(lambda: run_msol("signin", "--browser", self.auth_url))
-        self.signin_btn = QPushButton("Start sign-in"); self.signin_btn.setDefault(True)
+        self.reopen_btn.clicked.connect(self._open_signin_page)
+        self.signin_btn = QPushButton(START_SIGNIN); self.signin_btn.setDefault(True)
         self.signin_btn.clicked.connect(self._signin_button)
         v.addLayout(self._buttons(self._cancel_button(), self.reopen_btn, self.signin_btn))
         return w
 
     def _enter_signin(self) -> None:
         self.response.clear(); self.response.setEnabled(False)
-        self.reopen_btn.hide(); self.signin_btn.setText("Start sign-in"); self.signin_btn.setEnabled(True)
+        self.reopen_btn.hide(); self.signin_btn.setText(START_SIGNIN); self.signin_btn.setEnabled(True)
         self.signin_note.setText("")
 
     def _signin_button(self) -> None:
@@ -805,11 +806,16 @@ class OneDriveSetupDialog(QDialog):
         if f.is_file() and f.stat().st_size:
             self.auth_url = f.read_text().strip()
             self.poll.stop()
-            run_msol("signin", "--browser", self.auth_url)
+            self._open_signin_page()
             self.signin_note.setText("Microsoft's sign-in page is open in a browser window (it may be behind this one).")
             self.response.setEnabled(True); self.response.setFocus()
             self.reopen_btn.show()
             self.signin_btn.setText("Continue")
+
+    def _open_signin_page(self) -> None:
+        """msol reads (and checks) the address from the client's file itself."""
+        if self.auth_dir is not None:
+            run_msol("sync", "signin-page", str(Path(self.auth_dir.name) / "url"))
 
     def _response_changed(self, text: str) -> None:
         if self.auth_url:
@@ -842,7 +848,7 @@ class OneDriveSetupDialog(QDialog):
 
     def _enter_signin_retry(self) -> None:
         self.response.setEnabled(False); self.reopen_btn.hide()
-        self.signin_btn.setText("Start sign-in"); self.signin_btn.setEnabled(True)
+        self.signin_btn.setText(START_SIGNIN); self.signin_btn.setEnabled(True)
 
     # --- 3. folder and folders ---------------------------------------------------
     def _what_page(self) -> QWidget:
@@ -931,7 +937,12 @@ class OneDriveSetupDialog(QDialog):
             self.mode_manual.setChecked(True)
 
     def _save_mode(self) -> None:
-        mode = "gui" if self.mode_gui.isChecked() else "manual" if self.mode_manual.isChecked() else "service"
+        if self.mode_gui.isChecked():
+            mode = "gui"
+        elif self.mode_manual.isChecked():
+            mode = "manual"
+        else:
+            mode = "service"
         if mode == "gui" and self.status.get("gui", "missing") == "missing":
             if self._run(["sync", "gui-install"], self.mode_log) != 0:
                 return

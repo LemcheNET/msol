@@ -243,7 +243,7 @@ class OneDriveSetup(QtCase):
             self.assertEqual(args[:3], ["sync", "signin", "--files"])
             Path(args[3]).write_text("https://login.microsoftonline.com/authorize?x\n")
             dlg._poll_signin()
-        run.assert_called_once_with("signin", "--browser", "https://login.microsoftonline.com/authorize?x")
+        run.assert_called_once_with("sync", "signin-page", args[3])
         self.assertFalse(dlg.signin_btn.isEnabled())
         dlg.response.setText("https://login.microsoftonline.com/common/oauth2/nativeclient?code=abc")
         self.assertTrue(dlg.signin_btn.isEnabled())
