@@ -23,9 +23,9 @@ from pathlib import Path
 from PyQt6.QtCore import QPoint, QProcess, QRect, QSize, Qt, QTimer
 from PyQt6.QtGui import QIcon
 from PyQt6.QtWidgets import (
-    QApplication, QButtonGroup, QCheckBox, QDialog, QFrame, QGridLayout, QGroupBox, QHBoxLayout, QLayout,
-    QLabel, QMessageBox, QProgressBar, QProgressDialog, QPushButton, QRadioButton,
-    QScrollArea, QStackedWidget,
+    QApplication, QButtonGroup, QCheckBox, QDialog, QFileDialog, QFrame, QGridLayout, QGroupBox, QHBoxLayout,
+    QLayout, QLabel, QLineEdit, QMessageBox, QPlainTextEdit, QProgressBar, QProgressDialog, QPushButton,
+    QRadioButton, QScrollArea, QStackedWidget,
     QToolButton, QVBoxLayout, QWidget,
 )
 
@@ -238,6 +238,31 @@ def msol_icon() -> QIcon:
 def run_msol(*args: str) -> None:
     subprocess.Popen([str(MSOL), *args], start_new_session=True,
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def connectivity() -> str:
+    """'online', 'offline' or 'unknown', from NetworkManager (quick: no network requests)."""
+    try:
+        out = subprocess.run(["nmcli", "-t", "networking", "connectivity"],
+                             capture_output=True, text=True, timeout=2).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+    return {"full": "online", "none": "offline"}.get(out, "unknown")
+
+
+def sync_status() -> dict[str, str]:
+    """`msol sync status` as a dict: client, signed-in, folder, only, synced, mode, service, gui."""
+    out = subprocess.run([str(MSOL), "sync", "status"], capture_output=True, text=True).stdout
+    return {k.strip(): v.strip() for k, _, v in (l.partition(":") for l in out.splitlines()) if v}
+
+
+# Where Microsoft's sign-in for the OneDrive client ends: a blank page whose
+# address (with ?code=...) the client needs.
+OD_RESPONSE_PREFIX = "https://login.microsoftonline.com/common/oauth2/nativeclient?"
+
+
+def valid_response(url: str) -> bool:
+    return url.startswith(OD_RESPONSE_PREFIX) and "code=" in url and not re.search(r"\s", url)
 
 
 STYLE = """
@@ -611,6 +636,406 @@ class EdgeInstallDialog(QDialog):
         super().reject()
 
 
+class OneDriveSetupDialog(QDialog):
+    """Guided OneDrive sync setup: the same four steps as `msol sync setup`.
+
+    1. Install the OneDrive client (administrator password asked by the system).
+    2. Sign it in: Microsoft's page opens in msol's Edge; you paste the address
+       of the blank page it ends on.
+    3. Choose the folder, and optionally only some OneDrive folders.
+    4. Choose how it keeps syncing: background service, OneDriveGUI, or manual.
+    Each step runs the matching `msol sync` command and is skipped when done.
+    """
+
+    CLIENT, SIGNIN, WHAT, MODE, DONE = range(5)
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Set up OneDrive sync")
+        self.setMinimumSize(600, 460)
+        self.stack = QStackedWidget()
+        for page in (self._client_page, self._signin_page, self._what_page, self._mode_page, self._done_page):
+            self.stack.addWidget(page())
+        lay = QVBoxLayout(self); lay.setContentsMargins(24, 20, 24, 16); lay.addWidget(self.stack)
+        self.proc: QProcess | None = None
+        self.auth_dir: tempfile.TemporaryDirectory | None = None
+        self.auth_url = ""
+        self.poll = QTimer(self); self.poll.setInterval(500); self.poll.timeout.connect(self._poll_signin)
+        self.status = sync_status()
+        self._go(self._first_open_step())
+
+    # --- helpers ---------------------------------------------------------------
+    _page = staticmethod(SignInWizard._page)
+    _text = staticmethod(SignInWizard._text)
+
+    @staticmethod
+    def _buttons(*buttons: QPushButton) -> QHBoxLayout:
+        row = QHBoxLayout(); row.addStretch(1)
+        for b in buttons:
+            row.addWidget(b)
+        return row
+
+    def _cancel_button(self) -> QPushButton:
+        b = QPushButton("Cancel"); b.clicked.connect(self.reject); return b
+
+    def _first_open_step(self) -> int:
+        s = self.status
+        if s.get("client", "missing") == "missing":
+            return self.CLIENT
+        if s.get("signed-in") != "yes":
+            return self.SIGNIN
+        return self.WHAT
+
+    def _go(self, page: int) -> None:
+        self.status = sync_status()
+        {self.CLIENT: self._enter_client, self.SIGNIN: self._enter_signin, self.WHAT: self._enter_what,
+         self.MODE: self._enter_mode, self.DONE: self._enter_done}[page]()
+        self.stack.setCurrentIndex(page)
+
+    def _run(self, args: list[str], log: QPlainTextEdit) -> int:
+        """Runs `msol <args>`, shows its output in <log>, keeps the window responsive."""
+        log.show(); log.clear()
+        proc = QProcess(self)
+        proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        proc.readyReadStandardOutput.connect(
+            lambda: log.appendPlainText(bytes(proc.readAllStandardOutput()).decode(errors="replace").rstrip()))
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            proc.start(str(MSOL), args)
+            while not proc.waitForFinished(100):
+                QApplication.processEvents()
+        finally:
+            QApplication.restoreOverrideCursor()
+        rest = bytes(proc.readAllStandardOutput()).decode(errors="replace").rstrip()
+        if rest:
+            log.appendPlainText(rest)
+        return proc.exitCode() if proc.exitStatus() == QProcess.ExitStatus.NormalExit else 1
+
+    @staticmethod
+    def _log() -> QPlainTextEdit:
+        log = QPlainTextEdit(); log.setReadOnly(True); log.setMaximumBlockCount(500); log.hide()
+        log.setStyleSheet("font-family: monospace; font-size: 9pt;")
+        return log
+
+    # --- 1. client ---------------------------------------------------------------
+    def _client_page(self) -> QWidget:
+        w, v = self._page("Step 1 of 4: the OneDrive client")
+        v.addWidget(self._text(
+            "OneDrive sync keeps a folder on this computer in step with your OneDrive, so your files "
+            "open in desktop apps (LibreOffice, …) also without a network. It uses the "
+            "<b>OneDrive Client for Linux</b> (github.com/abraunegg/onedrive)."))
+        self.client_text = self._text(""); v.addWidget(self.client_text)
+        self.client_log = self._log(); v.addWidget(self.client_log, 1)
+        v.addStretch(1)
+        self.client_btn = QPushButton("Install"); self.client_btn.setDefault(True)
+        self.client_btn.clicked.connect(self._install_client)
+        v.addLayout(self._buttons(self._cancel_button(), self.client_btn))
+        return w
+
+    def _enter_client(self) -> None:
+        if self.status.get("client", "missing") != "missing":
+            self.client_text.setText(f"Installed ({self.status['client']}).")
+            self.client_btn.setText("Next")
+        else:
+            self.client_text.setText(
+                "Not installed. <b>Install</b> adds the client's own package repository (on the openSUSE "
+                "Build Service, which the client's install guide recommends) and installs the "
+                "<tt>onedrive</tt> package. Your system asks for an administrator password.")
+            self.client_btn.setText("Install")
+
+    def _install_client(self) -> None:
+        if self.status.get("client", "missing") == "missing":
+            self.client_btn.setEnabled(False)
+            code = self._run(["sync", "install-client", "--yes"], self.client_log)
+            self.client_btn.setEnabled(True)
+            if code != 0:
+                self.client_text.setText("<b>The OneDrive client could not be installed.</b> The output is below.")
+                return
+        self._go(self.SIGNIN if sync_status().get("signed-in") != "yes" else self.WHAT)
+
+    # --- 2. sign in --------------------------------------------------------------
+    def _signin_page(self) -> QWidget:
+        w, v = self._page("Step 2 of 4: sign in to OneDrive")
+        self.signin_text = self._text(
+            "<b>Start sign-in</b> opens Microsoft's sign-in page in a browser window of msol's Edge."
+            "<ol><li>Sign in and accept what the OneDrive client asks for.</li>"
+            "<li>You end on a <b>blank page</b>. Copy its whole address from the address bar.</li>"
+            "<li>Paste it below and click <b>Continue</b>.</li></ol>")
+        v.addWidget(self.signin_text)
+        self.response = QLineEdit(); self.response.setPlaceholderText(OD_RESPONSE_PREFIX + "code=…")
+        self.response.textChanged.connect(self._response_changed)
+        v.addWidget(self.response)
+        self.signin_note = self._text(""); self.signin_note.setObjectName("subtitle"); v.addWidget(self.signin_note)
+        v.addStretch(1)
+        self.reopen_btn = QPushButton("Open the sign-in page again")
+        self.reopen_btn.clicked.connect(lambda: run_msol("signin", "--browser", self.auth_url))
+        self.signin_btn = QPushButton("Start sign-in"); self.signin_btn.setDefault(True)
+        self.signin_btn.clicked.connect(self._signin_button)
+        v.addLayout(self._buttons(self._cancel_button(), self.reopen_btn, self.signin_btn))
+        return w
+
+    def _enter_signin(self) -> None:
+        self.response.clear(); self.response.setEnabled(False)
+        self.reopen_btn.hide(); self.signin_btn.setText("Start sign-in"); self.signin_btn.setEnabled(True)
+        self.signin_note.setText("")
+
+    def _signin_button(self) -> None:
+        if self.proc is None:
+            self._start_signin()
+        else:
+            self._send_response()
+
+    def _start_signin(self) -> None:
+        runtime = os.environ.get("XDG_RUNTIME_DIR") or None
+        self.auth_dir = tempfile.TemporaryDirectory(prefix="msol-onedrive.", dir=runtime)
+        d = Path(self.auth_dir.name)
+        self.auth_url = ""
+        self.proc = QProcess(self)
+        self.proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        self.proc.finished.connect(self._signin_finished)
+        self.proc.start(str(MSOL), ["sync", "signin", "--files", str(d / "url"), str(d / "response")])
+        self.signin_btn.setEnabled(False)
+        self.signin_note.setText("Starting the OneDrive client…")
+        self.poll.start()
+
+    def _poll_signin(self) -> None:
+        if self.auth_url or self.auth_dir is None:
+            return
+        f = Path(self.auth_dir.name) / "url"
+        if f.is_file() and f.stat().st_size:
+            self.auth_url = f.read_text().strip()
+            self.poll.stop()
+            run_msol("signin", "--browser", self.auth_url)
+            self.signin_note.setText("Microsoft's sign-in page is open in a browser window (it may be behind this one).")
+            self.response.setEnabled(True); self.response.setFocus()
+            self.reopen_btn.show()
+            self.signin_btn.setText("Continue")
+
+    def _response_changed(self, text: str) -> None:
+        if self.auth_url:
+            self.signin_btn.setEnabled(valid_response(text.strip()))
+
+    def _send_response(self) -> None:
+        url = self.response.text().strip()
+        if not valid_response(url) or self.auth_dir is None:
+            return
+        d = Path(self.auth_dir.name)
+        (d / "response.tmp").write_text(url + "\n")
+        (d / "response.tmp").replace(d / "response")   # the client waits for this file to appear
+        self.signin_btn.setEnabled(False); self.response.setEnabled(False)
+        self.signin_note.setText("Finishing the sign-in…")
+
+    def _signin_finished(self, code: int, _status=None) -> None:
+        self.poll.stop()
+        output = bytes(self.proc.readAllStandardOutput()).decode(errors="replace") if self.proc else ""
+        self.proc = None
+        if self.auth_dir:
+            self.auth_dir.cleanup(); self.auth_dir = None
+        if code == 0 and sync_status().get("signed-in") == "yes":
+            subprocess.run([str(MSOL), "note", "onedrive setup: signed in"], capture_output=True)
+            self._go(self.WHAT)
+            return
+        lines = [l.strip() for l in output.splitlines() if l.strip()]
+        self.signin_note.setText("<b>The sign-in didn't finish.</b> " + (lines[-1] if lines else "")
+                                 + "<br>Click <b>Start sign-in</b> to try again.")
+        self._enter_signin_retry()
+
+    def _enter_signin_retry(self) -> None:
+        self.response.setEnabled(False); self.reopen_btn.hide()
+        self.signin_btn.setText("Start sign-in"); self.signin_btn.setEnabled(True)
+
+    # --- 3. folder and folders ---------------------------------------------------
+    def _what_page(self) -> QWidget:
+        w, v = self._page("Step 3 of 4: where, and what to sync")
+        self.what_text = self._text(""); v.addWidget(self.what_text)
+        row = QHBoxLayout()
+        self.folder = QLineEdit(); row.addWidget(QLabel("Folder:")); row.addWidget(self.folder, 1)
+        self.browse_btn = QPushButton(QIcon.fromTheme("document-open-folder"), "Browse…")
+        self.browse_btn.clicked.connect(self._browse); row.addWidget(self.browse_btn)
+        v.addLayout(row)
+        self.all_folders = QRadioButton("Everything in my OneDrive")
+        self.some_folders = QRadioButton("Only these folders (one per line, as named in OneDrive):")
+        grp = QButtonGroup(self); grp.addButton(self.all_folders); grp.addButton(self.some_folders)
+        self.only = QPlainTextEdit(); self.only.setPlaceholderText("Documents\nWork/Projects"); self.only.setMaximumHeight(90)
+        self.some_folders.toggled.connect(self.only.setEnabled)
+        v.addWidget(self.all_folders); v.addWidget(self.some_folders); v.addWidget(self.only)
+        self.what_log = self._log(); v.addWidget(self.what_log, 1)
+        v.addStretch(1)
+        nxt = QPushButton("Next"); nxt.setDefault(True); nxt.clicked.connect(self._save_what)
+        v.addLayout(self._buttons(self._cancel_button(), nxt))
+        return w
+
+    def _enter_what(self) -> None:
+        s = self.status
+        synced = s.get("synced") == "yes"
+        only = [f.strip("/") for f in s.get("only", "all").split(",") if f and f != "all"]
+        self.folder.setText(s.get("folder", str(Path.home() / "OneDrive")))
+        self.only.setPlainText("\n".join(only))
+        (self.some_folders if only else self.all_folders).setChecked(True)
+        self.only.setEnabled(bool(only))
+        for wdg in (self.folder, self.browse_btn, self.all_folders, self.some_folders, self.only):
+            wdg.setEnabled(not synced and (wdg is not self.only or bool(only)))
+        self.what_text.setText(
+            "OneDrive has synced to this computer before. Changing the folder or the folders that sync "
+            "needs a full resync of the client, so they can't be changed here." if synced else
+            "Your OneDrive files go into this folder. To save space, sync only the folders you need "
+            "offline; everything is downloaded otherwise.")
+
+    def _browse(self) -> None:
+        d = QFileDialog.getExistingDirectory(self, "Folder for your OneDrive files", self.folder.text())
+        if d:
+            self.folder.setText(d)
+
+    def _save_what(self) -> None:
+        if self.status.get("synced") != "yes":
+            folders = [l.strip() for l in self.only.toPlainText().splitlines() if l.strip()]
+            if self.some_folders.isChecked() and not folders:
+                QMessageBox.warning(self, "Folders", "Type the names of the folders to sync, or choose Everything.")
+                return
+            if self._run(["sync", "folder", self.folder.text().strip()], self.what_log) != 0:
+                return
+            args = folders if self.some_folders.isChecked() else ["all"]
+            if self._run(["sync", "folders", *args], self.what_log) != 0:
+                return
+        self._go(self.MODE)
+
+    # --- 4. how to keep syncing --------------------------------------------------
+    def _mode_page(self) -> QWidget:
+        w, v = self._page("Step 4 of 4: keep it in sync")
+        self.mode_service = QRadioButton("In the background, from login (recommended)")
+        self.mode_gui = QRadioButton("With OneDriveGUI: a tray icon that shows sync progress")
+        self.mode_manual = QRadioButton("Only when I run “msol sync now”")
+        grp = QButtonGroup(self)
+        notes = {
+            self.mode_service: "Runs the OneDrive client as a systemd user service.",
+            self.mode_gui: "Downloads the OneDriveGUI AppImage from github.com/bpozdena/OneDriveGUI "
+                           "(about 60 MB, checked against the SHA-256 GitHub publishes). If it asks for a "
+                           "profile, import the existing OneDrive configuration.",
+            self.mode_manual: "Nothing runs in the background.",
+        }
+        for b, note in notes.items():
+            grp.addButton(b); v.addWidget(b)
+            n = QLabel(note); n.setWordWrap(True); n.setObjectName("subtitle"); n.setContentsMargins(26, 0, 0, 6)
+            v.addWidget(n)
+        self.mode_log = self._log(); v.addWidget(self.mode_log, 1)
+        v.addStretch(1)
+        nxt = QPushButton("Finish"); nxt.setDefault(True); nxt.clicked.connect(self._save_mode)
+        v.addLayout(self._buttons(self._cancel_button(), nxt))
+        return w
+
+    def _enter_mode(self) -> None:
+        mode = self.status.get("mode", "manual")
+        {"service": self.mode_service, "gui": self.mode_gui}.get(mode, self.mode_service).setChecked(True)
+        self.mode_service.setEnabled(self.status.get("service") != "missing")
+        if self.status.get("service") == "missing" and mode != "gui":
+            self.mode_manual.setChecked(True)
+
+    def _save_mode(self) -> None:
+        mode = "gui" if self.mode_gui.isChecked() else "manual" if self.mode_manual.isChecked() else "service"
+        if mode == "gui" and self.status.get("gui", "missing") == "missing":
+            if self._run(["sync", "gui-install"], self.mode_log) != 0:
+                return
+        if self._run(["sync", "mode", mode], self.mode_log) != 0:
+            return
+        self._go(self.DONE)
+
+    # --- done ------------------------------------------------------------------
+    def _done_page(self) -> QWidget:
+        w, v = self._page("OneDrive sync is set up")
+        self.done_text = self._text(""); v.addWidget(self.done_text); v.addStretch(1)
+        open_btn = QPushButton(QIcon.fromTheme("folder-cloud"), "Open the folder")
+        open_btn.clicked.connect(lambda: run_msol("sync", "open"))
+        ok = QPushButton("Done"); ok.setDefault(True); ok.clicked.connect(self.accept)
+        v.addLayout(self._buttons(open_btn, ok))
+        return w
+
+    def _enter_done(self) -> None:
+        s = self.status
+        how = {"service": "It syncs in the background, also after you log in again.",
+               "gui": "OneDriveGUI keeps it in sync; find it in the system tray.",
+               }.get(s.get("mode", ""), "It syncs when you run <tt>msol sync now</tt>.")
+        first = "" if s.get("synced") == "yes" else " The first sync downloads your files; that can take a while."
+        self.done_text.setText(f"Your OneDrive files are in <b>{s.get('folder', '~/OneDrive')}</b>. {how}{first}"
+                               "<br><br>Open them in desktop apps when you're offline.")
+
+    def reject(self) -> None:
+        self.poll.stop()
+        if self.proc is not None and self.proc.state() != QProcess.ProcessState.NotRunning:
+            self.proc.finished.disconnect()
+            self.proc.kill(); self.proc.waitForFinished(3000)
+        self.proc = None
+        if self.auth_dir:
+            self.auth_dir.cleanup(); self.auth_dir = None
+        super().reject()
+
+
+class OfflineDialog(QDialog):
+    """What works without a network, and setting it up (msol offline / msol sync)."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Work offline")
+        self.setMinimumWidth(560)
+        self.net = QLabel()
+        intro = QLabel("Microsoft's web apps need an internet connection. These keep working without one:")
+        intro.setWordWrap(True)
+
+        outlook = QGroupBox("Outlook and Calendar"); ol = QVBoxLayout(outlook)
+        ol.addWidget(SignInWizard._text(
+            "Turn on Outlook's offline mode once, while you're online: in Outlook click "
+            "<b>Settings</b> (gear icon) → <b>General</b> → <b>Offline</b> and turn on offline mode. "
+            "Recent mail, calendar and contacts are then kept on this computer, in msol's Edge profile, "
+            "and mail you write offline is sent when you're back. Microsoft offers this for work and "
+            "school accounts."))
+        open_outlook = QPushButton(QIcon.fromTheme("internet-mail"), "Open Outlook")
+        open_outlook.clicked.connect(lambda: run_msol("offline", "outlook"))
+        ol.addLayout(OneDriveSetupDialog._buttons(open_outlook))
+
+        files = QGroupBox("Your OneDrive files"); fl = QVBoxLayout(files)
+        self.files_text = SignInWizard._text(""); fl.addWidget(self.files_text)
+        self.setup_btn = QPushButton(QIcon.fromTheme("folder-sync"), "Set up OneDrive sync…")
+        self.setup_btn.clicked.connect(self._setup)
+        self.open_btn = QPushButton(QIcon.fromTheme("folder-cloud"), "Open the folder")
+        self.open_btn.clicked.connect(lambda: run_msol("sync", "open"))
+        self.gui_btn = QPushButton(QIcon.fromTheme("folder-cloud"), "Open OneDriveGUI")
+        self.gui_btn.clicked.connect(lambda: run_msol("sync", "gui"))
+        fl.addLayout(OneDriveSetupDialog._buttons(self.gui_btn, self.open_btn, self.setup_btn))
+
+        rest = SignInWizard._text(
+            "Word, Excel, PowerPoint, OneNote, Teams and the other web apps need a network. "
+            "When you open one offline, msol says so and offers your OneDrive folder instead.")
+        rest.setObjectName("subtitle")
+        close = QPushButton("Close"); close.setDefault(True); close.clicked.connect(self.accept)
+
+        lay = QVBoxLayout(self); lay.setContentsMargins(24, 20, 24, 16); lay.setSpacing(12)
+        for wdg in (self.net, intro, outlook, files, rest):
+            lay.addWidget(wdg)
+        lay.addLayout(OneDriveSetupDialog._buttons(close))
+        self.refresh()
+
+    def refresh(self) -> None:
+        net = connectivity()
+        self.net.setText({"online": "You're <b>online</b>.", "offline": "You're <b>offline</b>."}
+                         .get(net, "Network status unknown."))
+        s = sync_status()
+        ready = s.get("signed-in") == "yes" and s.get("client", "missing") != "missing"
+        if ready:
+            how = {"service": "kept in sync in the background", "gui": "kept in sync by OneDriveGUI"}.get(
+                s.get("mode", ""), "synced when you run “msol sync now”")
+            self.files_text.setText(f"Synced to <b>{s.get('folder', '')}</b> ({how}). "
+                                    "Open them in desktop apps (LibreOffice, …) while offline.")
+        else:
+            self.files_text.setText("Not synced to this computer yet. OneDrive sync keeps a folder here in "
+                                    "step with your OneDrive, so your files open also without a network.")
+        self.setup_btn.setText("Change OneDrive sync…" if ready else "Set up OneDrive sync…")
+        self.open_btn.setVisible(ready and Path(s.get("folder", "/nonexistent")).is_dir())
+        self.gui_btn.setVisible(s.get("gui", "missing") != "missing")
+
+    def _setup(self) -> None:
+        OneDriveSetupDialog(self).exec()
+        self.refresh()
+
+
 class Launcher(QWidget):
 
     def __init__(self) -> None:
@@ -635,6 +1060,17 @@ class Launcher(QWidget):
         wl.addWidget(self.install_edge_btn, 0, Qt.AlignmentFlag.AlignVCenter)
         self.warning.hide()
         self.edge_update_pending = False   # the banner offers an update, not a first install
+
+        # Shown while offline (see refresh).
+        self.offline = QFrame(); self.offline.setObjectName("warning")
+        self.offline_text = QLabel(); self.offline_text.setWordWrap(True)
+        offline_btn = QPushButton(QIcon.fromTheme("network-disconnect"), "Work offline…")
+        offline_btn.clicked.connect(self.work_offline)
+        ol = QHBoxLayout(self.offline); ol.setContentsMargins(12, 8, 12, 8)
+        oicon = QLabel(); oicon.setPixmap(QIcon.fromTheme("network-offline").pixmap(22, 22))
+        ol.addWidget(oicon, 0, Qt.AlignmentFlag.AlignTop); ol.addWidget(self.offline_text, 1)
+        ol.addWidget(offline_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.offline.hide()
 
         self.tiles = QWidget()
         self.tiles_layout = QVBoxLayout(self.tiles); self.tiles_layout.setContentsMargins(0, 0, 8, 0)
@@ -666,6 +1102,10 @@ class Launcher(QWidget):
         customize_btn.setToolTip("Choose which Microsoft apps to show, and generic or official icons")
         customize_btn.clicked.connect(self.customize)
         account_row.addWidget(customize_btn)
+        offline_btn = QPushButton(QIcon.fromTheme("folder-sync"), "Work offline…")
+        offline_btn.setToolTip("Outlook's offline mode, and OneDrive sync for your files")
+        offline_btn.clicked.connect(self.work_offline)
+        account_row.addWidget(offline_btn)
         uninstall_btn = QPushButton(QIcon.fromTheme("edit-delete"), "Uninstall…")
         uninstall_btn.setToolTip("Remove the menu entries, or everything msol has set up on this computer")
         uninstall_btn.clicked.connect(self.uninstall)
@@ -674,6 +1114,7 @@ class Launcher(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(28, 24, 28, 20); layout.setSpacing(14)
         layout.addWidget(title); layout.addWidget(subtitle); layout.addWidget(self.warning)
+        layout.addWidget(self.offline)
         layout.addSpacing(6); layout.addWidget(scroll, 1)
         layout.addLayout(status_row); layout.addWidget(self.account); layout.addLayout(account_row)
 
@@ -749,6 +1190,12 @@ class Launcher(QWidget):
         self.signin_btn.setVisible(state != "persistent")
         n = len(edge_pids())
         self.running.setText("Apps running" if n else "No apps open")
+        offline = connectivity() == "offline"
+        if offline:
+            self.offline_text.setText(
+                "<b>You're offline.</b> Only Outlook and Calendar work (with Outlook's offline mode on), "
+                "and your OneDrive files if they are synced to this computer.")
+        self.offline.setVisible(offline)
 
     def edge_check(self, ask: bool = False) -> None:
         """Warn (and on start, offer to install) when msol's own Edge is missing."""
@@ -794,6 +1241,9 @@ class Launcher(QWidget):
             self.edge_check()
             self.build_tiles()
             self.refresh()
+
+    def work_offline(self) -> None:
+        OfflineDialog(self).exec()
 
     def sign_in_edge(self) -> None:
         SignInWizard(self).exec()

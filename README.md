@@ -86,6 +86,37 @@ First time only:
    account. Edge then signs you in to Microsoft sites on its own.
 4. Close the window and open apps from the menu. They are already signed in.
 
+## Working offline
+
+Microsoft's web apps need a network, and a caching proxy can't change that: their
+pages are live, signed-in API calls. What does work offline:
+
+- **Outlook and Calendar**, after you turn on Outlook's offline mode once:
+  Outlook → Settings → General → Offline (`msol offline outlook` opens Outlook).
+  Microsoft offers this for work and school accounts.
+- **Your OneDrive files**, synced to this computer by the
+  [OneDrive Client for Linux](https://github.com/abraunegg/onedrive). Open them in
+  desktop apps.
+
+`msol offline` shows what is set up. Opening another app while offline shows a
+notice that offers your OneDrive folder instead (`MSOL_OFFLINE_CHECK=off` in
+`msol.conf` turns it off). The launcher shows a banner while you're offline.
+
+**OneDrive sync, guided:** in the launcher click **Work offline… → Set up
+OneDrive sync…**, or run `msol sync setup` in a terminal. Both walk through:
+
+1. installing the client from its maintainers' repository (needs your password),
+2. signing in (Microsoft's page opens in msol's Edge; you paste the address of
+   the blank page you end on),
+3. choosing the folder (default `~/OneDrive`) and, if you like, only some folders,
+4. keeping it in sync: in the background (systemd user service), with
+   [OneDriveGUI](https://github.com/bpozdena/OneDriveGUI) (a tray icon; msol
+   downloads its AppImage and checks it against the SHA-256 GitHub publishes),
+   or only when you run `msol sync now`.
+
+Single steps: `msol sync status|install-client|signin|folder|folders|mode|now|open|gui-install|gui`.
+`msol uninstall --all` removes OneDriveGUI but keeps your files and the client's settings.
+
 ## Choosing apps
 
 `apps.conf` lists 31 Microsoft web apps in groups: **Office**, **Collaboration**,
