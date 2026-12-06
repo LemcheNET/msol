@@ -119,7 +119,7 @@ Single steps: `msol sync status|install-client|signin|folder|folders|mode|now|op
 
 ## Choosing apps
 
-`apps.conf` lists 31 Microsoft web apps in groups: **Office**, **Collaboration**,
+`apps.conf` lists 32 Microsoft web apps in groups: **Office**, **Collaboration**,
 **Power Platform**, **Viva** and **More**. By default only the Office group is
 shown: Microsoft 365 Copilot, Microsoft 365, Outlook, Calendar, Word, Excel,
 PowerPoint, OneNote, OneDrive and Teams.
