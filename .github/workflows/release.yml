@@ -55,6 +55,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         # (A release made with the workflow token doesn't trigger other workflows by itself.)
         run: gh workflow run pages.yml --repo "$GITHUB_REPOSITORY" --ref main
+      - name: Build the Flatpak of this release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        # (It publishes only when the repository variable PUBLISH_FLATPAK is "true".)
+        run: gh workflow run flatpak.yml --repo "$GITHUB_REPOSITORY" --ref main
+
       - name: Add the release to the LemcheNET apt repository
         env:
           # Fine-grained token with Contents: read and write on LemcheNET/products.lemche.net only.

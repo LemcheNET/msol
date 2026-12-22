@@ -7,7 +7,7 @@ name: Pages
 on:
   push:
     branches: [main]
-    paths: ['site/**', 'packaging/apt/**', '.github/workflows/pages.yml']
+    paths: ['site/**', 'packaging/apt/**', 'packaging/flatpak/**', '.github/workflows/pages.yml']
   pull_request:
     paths: ['site/**', 'packaging/apt/**', '.github/workflows/pages.yml']
   workflow_dispatch:
@@ -65,6 +65,22 @@ jobs:
           sudo apt-get install -y msol
           msol version
           sudo rm "$src"
+
+      # Only when publishing is switched on (see flatpak.yml).
+      - name: Build the signed Flatpak repository
+        if: github.event_name != 'pull_request' && vars.PUBLISH_FLATPAK == 'true'
+        env:
+          APT_SIGNING_KEY: ${{ secrets.APT_SIGNING_KEY }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
+          if ! gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern msol.flatpak --dir "$RUNNER_TEMP"; then
+            echo "::warning::$tag has no msol.flatpak yet: the site is deployed without the Flatpak repository."
+            exit 0
+          fi
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq flatpak ostree >/dev/null
+          packaging/flatpak/build-repo.sh "$RUNNER_TEMP/msol.flatpak" site/flatpak
 
       - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         if: github.event_name != 'pull_request'
