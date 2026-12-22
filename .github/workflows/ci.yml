@@ -79,6 +79,7 @@ jobs:
           python3 -c "import PyQt6.QtWidgets"
       - name: Build and smoke-test the SteamOS package
         run: |
+          sudo apt-get install -y -qq libarchive-tools >/dev/null   # bsdtar, which SteamOS has
           VERSION="$(cat VERSION)" packaging/steamos/build.sh
           mkdir -p "$RUNNER_TEMP/steamos/home"
           tar -xzf dist/*-steamos.tar.gz -C "$RUNNER_TEMP/steamos"
