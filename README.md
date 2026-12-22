@@ -68,6 +68,24 @@ offers to download msol's own Edge and creates the menu entries. The package put
 msol in `/usr/lib/msol` with `msol` on your `PATH`. To change the app list, copy
 `/usr/lib/msol/apps.conf` to `~/.config/msol/apps.conf` and edit that copy.
 
+**SteamOS (Steam Deck), in Desktop Mode:** download
+`msol-<version>-steamos.tar.gz` and `SHA256SUMS` from the
+[latest release](https://github.com/LemcheNET/msol/releases/latest), then:
+
+```bash
+sha256sum -c --ignore-missing SHA256SUMS
+tar -xzf msol-*-steamos.tar.gz
+./msol-*-steamos/install.sh
+```
+
+It installs into your home folder only (no root, no `steamos-readonly
+disable`), so SteamOS updates keep it. If the system has no PyQt6, the installer
+puts a pinned copy from pypi.org in `~/.local/share/msol/venv`. There is no
+automatic update: run the newer release's `install.sh`, and run it again if a
+SteamOS update stops the launcher from starting. Remove msol with
+`~/.local/share/msol/app/install.sh --uninstall`. Not available on SteamOS:
+`msol sync install-client` (OneDrive client) and Game Mode.
+
 **From source:**
 
 ```bash
@@ -483,7 +501,7 @@ it into a login form in this profile.
 - CodeQL scans the Python, JavaScript and workflow files on every push, on pull
   requests and weekly.
 - A release: push a tag such as `v1.0.0`. The release workflow builds the
-  `.deb`, publishes it with a `SHA256SUMS` file, and starts the Pages workflow.
+  `.deb` and the SteamOS tarball, publishes them with a `SHA256SUMS` file, and starts the Pages workflow.
 - The APT repository (`https://products.lemche.net/msol/apt`) is rebuilt by the
   Pages workflow from the `.deb` files of all releases (`packaging/apt/build-repo.sh`),
   signed with the `APT_SIGNING_KEY` secret, and test-installed with apt before it
