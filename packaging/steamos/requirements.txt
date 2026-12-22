@@ -1,0 +1,12 @@
+# PyQt6 for systems that don't ship it (SteamOS). x86_64 wheels, installed with --require-hashes.
+PyQt6==6.12.2 \
+    --hash=sha256:aa4248c59ce457e597cc78efcbd2c16eafa072c875c865acda21de590548a03a
+PyQt6-Qt6==6.12.1 \
+    --hash=sha256:33208952342131e0477a461e31c654b679fa71b2b32af96422587ed0ea3e47ca
+PyQt6-sip==13.13.2 \
+    --hash=sha256:487d0f81b9c99a7742506dd7d0c0803fdc9784d35e0ee10f034ffb4a1b03a34c \
+    --hash=sha256:fce2c29a26686b2b0b5d3c2580dfff04590a326a350ab4a5867bbbacc4b85f28 \
+    --hash=sha256:561afdb6fe64f98f10eefcb7539c18e52de7d671c0861a39153ee0ae1cac00b5 \
+    --hash=sha256:1adf95358811549233140c56c80c63150df03b334360007b03809a60e4df8e18 \
+    --hash=sha256:f5b0235589a126f51d2f40f7b33daaebd9c13ca748475c69c5d105c4e9ea2bae \
+    --hash=sha256:19466c558247311419a809acba171fe946c55972991c476952039312cc643814

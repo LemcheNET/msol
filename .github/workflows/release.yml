@@ -38,7 +38,8 @@ jobs:
           echo "$VERSION" > VERSION
           mkdir -p dist
           "$(go env GOPATH)/bin/nfpm" package --config packaging/nfpm.yaml --packager deb --target dist/
-          (cd dist && sha256sum ./*.deb > SHA256SUMS)
+          packaging/steamos/build.sh
+          (cd dist && sha256sum ./*.deb ./*.tar.gz > SHA256SUMS)
       - name: Smoke-test
         run: |
           sudo apt-get update -qq
@@ -48,7 +49,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
-        run: gh release create "$TAG" dist/*.deb dist/SHA256SUMS --repo "$GITHUB_REPOSITORY" --title "msol $TAG" --generate-notes --verify-tag
+        run: gh release create "$TAG" dist/*.deb dist/*.tar.gz dist/SHA256SUMS --repo "$GITHUB_REPOSITORY" --title "msol $TAG" --generate-notes --verify-tag
       - name: Update the APT repository
         env:
           GH_TOKEN: ${{ github.token }}

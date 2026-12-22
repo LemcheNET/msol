@@ -19,6 +19,10 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 SELF="$HERE/msol"
+# The SteamOS install brings its own PyQt6 when the system has none.
+if [[ "$HERE" == "$HOME/.local/share/msol/app" && -x "$HOME/.local/share/msol/venv/bin/python3" ]]; then
+  export PATH="$HOME/.local/share/msol/venv/bin:$PATH"
+fi
 
 # ---- settings (override in ~/.config/msol/msol.conf or the environment) ------
 MSOL_PROFILE_DIR="${MSOL_PROFILE_DIR:-$HOME/.local/share/msol/edge-profile}"
@@ -81,7 +85,7 @@ if [[ -n "$IN_FLATPAK" ]]; then
   TRY_EXEC="${app_path%%/app/"$IN_FLATPAK"/*}/exports/bin/$IN_FLATPAK"
 else
   RUN_CLI="\"$SELF\""
-  RUN_GUI="\"$HERE/msol-launcher.py\""
+  RUN_GUI="\"$SELF\" gui"
   TRY_EXEC=""
   LAUNCHER_ICON="$HERE/icons/msol.svg"
 fi
@@ -724,6 +728,14 @@ edge_update_notice() {
   fi
 }
 
+# unpack_deb <file.deb> <dir>: dpkg-deb where there is one, else bsdtar (SteamOS, Arch).
+unpack_deb() {
+  if command -v dpkg-deb >/dev/null; then dpkg-deb -x "$1" "$2"; return; fi
+  command -v bsdtar >/dev/null || die "dpkg-deb or bsdtar is needed to unpack Edge"
+  mkdir -p "$2"
+  bsdtar -xOf "$1" 'data.tar*' | bsdtar -xf - -C "$2"
+}
+
 # Downloads the newest official Edge .deb from packages.microsoft.com, verifies
 # it (repository signature -> Packages index -> package SHA256) and unpacks it
 # into $MSOL_EDGE_DIR/<version>. No root, no apt repository, no system changes.
@@ -748,7 +760,7 @@ cmd_edge_install() {
 
   mkdir -p "$MSOL_EDGE_DIR"
   rm -rf "$MSOL_EDGE_DIR/$version.tmp"
-  dpkg-deb -x "$work/edge.deb" "$MSOL_EDGE_DIR/$version.tmp"
+  unpack_deb "$work/edge.deb" "$MSOL_EDGE_DIR/$version.tmp"
   mv -T "$MSOL_EDGE_DIR/$version.tmp" "$MSOL_EDGE_DIR/$version"
   ln -sfn "$version" "$MSOL_EDGE_DIR/current"
   echo "Installed Edge $version in $MSOL_EDGE_DIR/$version (now 'current')."
@@ -1341,7 +1353,7 @@ case "${1:-}" in
   install)   cmd_install ;;
   uninstall) shift; cmd_uninstall "$@" ;;
   list)      cmd_list ;;
-  gui)       exec "$HERE/msol-launcher.py" ;;
+  gui)       shift; exec "$HERE/msol-launcher.py" "$@" ;;
   wmclass)   wm_class_for "${2:?url}" ;;
   version|--version) cat "$HERE/VERSION" 2>/dev/null || echo dev ;;
   *) cat <<EOF
