@@ -158,6 +158,13 @@ def launcher_running() -> bool:
 
 # --- KWin window events -------------------------------------------------------
 
+def engine_of(cmdline: str) -> str:
+    """Which Edge a process is: msol's private copy, the Flatpak's own, or the Edge Flatpak."""
+    if not cmdline.startswith("/app/extra"):
+        return "private"
+    return "bundled" if os.environ.get("FLATPAK_ID") else "flatpak"
+
+
 def qdbus(*args: str) -> str:
     # qdbus6 (Debian/Ubuntu), qdbus-qt6 (Fedora) or qdbus (KDE Flatpak runtime)
     exe = next((b for b in ("qdbus6", "qdbus-qt6", "qdbus") if shutil.which(b)), "qdbus6")
@@ -241,7 +248,7 @@ def main() -> int:
             now_pids = edge_pids()
             for p in sorted(now_pids - pids):
                 cmd = Path(f"/proc/{p}/cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace")
-                engine = ("bundled" if os.environ.get("FLATPAK_ID") else "flatpak") if cmd.startswith("/app/extra") else "private"
+                engine = engine_of(cmd)
                 log("EDGE-START", f"pid {p} ({engine})")
             for p in sorted(pids - now_pids):
                 log("EDGE-EXIT", f"pid {p}")
