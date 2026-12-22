@@ -1,0 +1,144 @@
+name: Flatpak
+
+# Builds the msol Flatpak with the newest Edge and tests installing it. Microsoft
+# Edge is not in it: Flatpak downloads Edge from Microsoft at install time.
+#
+# Publishing is off until the repository variable PUBLISH_FLATPAK is "true". Then
+# a daily run (and each release) rebuilds the latest release when Edge or msol has
+# changed, attaches the bundle to that release and redeploys the site.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: '23 4 * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: flatpak-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  APP: io.github.LemcheNET.msol
+
+jobs:
+  build:
+    name: Build and test Flatpak
+    if: github.event_name != 'schedule' || vars.PUBLISH_FLATPAK == 'true'
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.what.outputs.tag }}
+      publish: ${{ steps.what.outputs.publish }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Decide what to build
+        id: what
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUBLISH: ${{ vars.PUBLISH_FLATPAK == 'true' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          publish="$PUBLISH" tag=""
+          if [ "$publish" = true ]; then
+            tag=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
+            git fetch -q --depth 1 origin "refs/tags/$tag"
+            git checkout -q FETCH_HEAD
+            if [ ! -x packaging/flatpak/prepare.sh ]; then
+              echo "::notice::$tag predates the Flatpak: nothing to publish."; publish=skip
+            elif [ "$EVENT" = schedule ]; then
+              mkdir -p "$RUNNER_TEMP/old"
+              gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern msol.flatpak.edge \
+                --dir "$RUNNER_TEMP/old" 2>/dev/null || true
+              latest=$(./msol edge-latest | cut -d' ' -f1)
+              if [ "$(cat "$RUNNER_TEMP/old/msol.flatpak.edge" 2>/dev/null)" = "$latest" ]; then
+                echo "::notice::$tag already has Edge $latest."; publish=skip
+              fi
+            fi
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
+
+      - name: Install Flatpak and flatpak-builder
+        if: steps.what.outputs.publish != 'skip'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq flatpak flatpak-builder ostree >/dev/null
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+
+      - name: Build the bundle
+        if: steps.what.outputs.publish != 'skip'
+        env:
+          TAG: ${{ steps.what.outputs.tag }}
+        run: |
+          version="${TAG#v}"
+          packaging/flatpak/prepare.sh "${version:-0.0.0-ci}" "$RUNNER_TEMP/msol.flatpak.edge"
+          flatpak-builder --user --install-deps-from=flathub --force-clean --disable-rofiles-fuse \
+            --repo="$RUNNER_TEMP/repo" build-dir "packaging/flatpak/$APP.yml"
+          flatpak build-bundle --runtime-repo=https://dl.flathub.org/repo/flathub.flatpakrepo \
+            "$RUNNER_TEMP/repo" "$RUNNER_TEMP/msol.flatpak" "$APP" stable
+
+      - name: Install it the way a user would
+        if: steps.what.outputs.publish != 'skip'
+        run: |
+          packaging/flatpak/build-repo.sh "$RUNNER_TEMP/msol.flatpak" "$RUNNER_TEMP/site"
+          flatpak remote-add --user --no-gpg-verify msoltest "file://$RUNNER_TEMP/site/repo"
+          flatpak install --user -y msoltest "$APP"
+          msol() { dbus-run-session -- flatpak run --command=msol "$APP" "$@"; }
+          msol version
+          msol engine | tee "$RUNNER_TEMP/engine"
+          grep -q '^engine:  bundled' "$RUNNER_TEMP/engine"
+          grep -q '^Microsoft Edge ' "$RUNNER_TEMP/engine"
+          dbus-run-session -- flatpak run --command=sh "$APP" -c 'for c in curl gpg pgrep python3; do command -v $c || exit 1; done'
+
+      - name: First start creates the menu entries
+        if: steps.what.outputs.publish != 'skip'
+        run: |
+          rc=0
+          dbus-run-session -- timeout 20 flatpak run --env=QT_QPA_PLATFORM=offscreen "$APP" || rc=$?
+          [ "$rc" = 124 ] || { echo "::error::the launcher exited with $rc"; exit 1; }
+          entries="$HOME/.local/share/applications"
+          grep -l '^X-MSOL=true' "$entries"/*.desktop
+          grep -h -E '^(Exec|TryExec)=' "$entries/msol-signin.desktop"
+          test -x "$(sed -n 's/^TryExec=//p' "$entries/msol-signin.desktop")"
+
+      - name: Edge starts
+        if: steps.what.outputs.publish != 'skip'
+        run: |
+          dbus-run-session -- timeout 90 flatpak run --command=sh "$APP" -c \
+            'zypak-wrapper /app/extra/msedge --headless=new --no-first-run --user-data-dir=$(mktemp -d) --dump-dom "data:text/html,<p>msol-edge-ok</p>"' \
+            | tee "$RUNNER_TEMP/dom"
+          grep -q msol-edge-ok "$RUNNER_TEMP/dom"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.what.outputs.publish != 'skip'
+        with:
+          name: msol-flatpak
+          path: |
+            ${{ runner.temp }}/msol.flatpak
+            ${{ runner.temp }}/msol.flatpak.edge
+
+  publish:
+    name: Attach to the release and redeploy the site
+    needs: build
+    if: needs.build.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write   # upload the release assets
+      actions: write    # start the Pages deploy
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: msol-flatpak
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          gh release upload "$TAG" msol.flatpak msol.flatpak.edge --clobber --repo "$GITHUB_REPOSITORY"
+          gh workflow run pages.yml --repo "$GITHUB_REPOSITORY" --ref main

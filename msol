@@ -10,6 +10,8 @@
 #            ~/.local/share/msol/edge. Runs on native Wayland, where every --app
 #            window gets its own app id (msedge-<host__path>-Default): sharp
 #            scaling, GPU from the host drivers, one taskbar entry per app.
+#   bundled  inside the msol Flatpak: the Edge that Flatpak downloaded from
+#            Microsoft when msol was installed (/app/extra), run through zypak.
 #   flatpak  the Edge Flatpak. It gives every Wayland window the same app id, so
 #            it runs under XWayland, where each --app window gets its own
 #            WM_CLASS (<host__path>) instead.
@@ -54,14 +56,35 @@ die() { echo "msol: $*" >&2; exit 1; }
 
 PRIVATE_EDGE_BIN="$MSOL_EDGE_DIR/current/opt/microsoft/msedge/msedge"
 MSOL_ENGINE_SETTING="$MSOL_ENGINE"      # what you chose; MSOL_ENGINE is what is used
-if [[ "$MSOL_ENGINE" == auto ]]; then
+# Running as the msol Flatpak? Then Edge comes with it (Flatpak extra-data).
+IN_FLATPAK=""; [[ -n "${FLATPAK_ID:-}" && -f /.flatpak-info ]] && IN_FLATPAK="$FLATPAK_ID"
+BUNDLED_EDGE_BIN=/app/extra/msedge
+if [[ -n "$IN_FLATPAK" ]]; then
+  MSOL_ENGINE=bundled
+elif [[ "$MSOL_ENGINE" == auto ]]; then
   [[ -x "$PRIVATE_EDGE_BIN" ]] && MSOL_ENGINE=private || MSOL_ENGINE=flatpak
 fi
 case "$MSOL_ENGINE" in
   private) MSOL_EDGE=("$PRIVATE_EDGE_BIN"); MSOL_OZONE="${MSOL_OZONE:-wayland}" ;;
+  bundled) MSOL_EDGE=(zypak-wrapper "$BUNDLED_EDGE_BIN"); MSOL_OZONE="${MSOL_OZONE:-wayland}" ;;
   flatpak) MSOL_EDGE=(flatpak run --command=/app/bin/edge com.microsoft.Edge); MSOL_OZONE="${MSOL_OZONE:-x11}" ;;
   *) die "MSOL_ENGINE must be auto, private or flatpak (got '$MSOL_ENGINE')" ;;
 esac
+
+# How menu entries start msol: directly, or through Flatpak from the host.
+if [[ -n "$IN_FLATPAK" ]]; then
+  RUN_CLI="flatpak run --command=msol $IN_FLATPAK"
+  RUN_GUI="flatpak run $IN_FLATPAK"
+  LAUNCHER_ICON="$IN_FLATPAK"
+  # Flatpak removes this file on uninstall, so KDE then hides msol's menu entries.
+  app_path="$(sed -n 's/^app-path=//p' /.flatpak-info)"
+  TRY_EXEC="${app_path%%/app/"$IN_FLATPAK"/*}/exports/bin/$IN_FLATPAK"
+else
+  RUN_CLI="\"$SELF\""
+  RUN_GUI="\"$HERE/msol-launcher.py\""
+  TRY_EXEC=""
+  LAUNCHER_ICON="$HERE/icons/msol.svg"
+fi
 
 # Prints "id|name|url|icon|comment|group|default|official" per app, trimmed,
 # with defaults for missing columns (group More, default on, official site).
@@ -111,7 +134,7 @@ wm_class_for() { # X11 WM_CLASS: the app name with leading/trailing "_" trimmed
 
 # The id KDE sees for an --app window: Wayland app id or X11 WM_CLASS.
 window_id_for() {
-  if [[ "$MSOL_OZONE" == wayland && "$MSOL_ENGINE" == private ]]; then
+  if [[ "$MSOL_OZONE" == wayland && "$MSOL_ENGINE" != flatpak ]]; then
     # Wayland app id keeps the trailing "_" (seen: msedge-outlook.office.com__mail_-Default)
     echo "msedge-$(app_name_for "$1")-Default"
   else
@@ -166,12 +189,13 @@ MSOL_LINKS="${MSOL_LINKS:-on}"
 EXT_ID="embkllcpilnlkleipfaldnmageiifmof"   # fixed by the "key" in extension/manifest.json
 
 link_flags() {
-  [[ "$MSOL_LINKS" == on && "$MSOL_ENGINE" == private && -f "$HERE/extension/manifest.json" ]] || return 0
+  [[ "$MSOL_LINKS" == on && "$MSOL_ENGINE" != flatpak && -f "$HERE/extension/manifest.json" ]] || return 0
   # Native Edge reads host registrations from its per-user folder; the profile
   # folder is written too for builds that look there.
   local dir
-  for dir in "$HOME/.config/microsoft-edge/NativeMessagingHosts" "$MSOL_PROFILE_DIR/NativeMessagingHosts"; do
-  mkdir -p "$dir"
+  for dir in "${XDG_CONFIG_HOME:-$HOME/.config}/microsoft-edge/NativeMessagingHosts" \
+             "$HOME/.config/microsoft-edge/NativeMessagingHosts" "$MSOL_PROFILE_DIR/NativeMessagingHosts"; do
+  mkdir -p "$dir" 2>/dev/null || continue    # (inside the Flatpak, ~/.config is not writable)
   cat > "$dir/com.msol.open.json" <<JSON
 {
   "name": "com.msol.open",
@@ -281,6 +305,7 @@ JS
 
 # KDE autostart entry for an app, started hidden (e.g. Teams, shown from the widget).
 cmd_autostart() { # autostart <id> on|off|status
+  [[ -z "$IN_FLATPAK" ]] || die "Starting apps at login is not available in the msol Flatpak"
   local id="${1:-}" action="${2:-status}"
   [[ -n "$id" ]] || die "usage: msol autostart <id> on|off|status"
   local name; name="$(app_field "$id" 2)" || die "unknown app '$id' (see: msol list)"
@@ -370,12 +395,14 @@ open_env() { # what msol-open.py reads (msol.conf may have set these)
 }
 
 cmd_open() { # open <file>: a local Office file in Word/Excel/PowerPoint for the web, via OneDrive
+  [[ -z "$IN_FLATPAK" ]] || die "Opening local files is not available in the msol Flatpak"
   [[ -n "${1:-}" ]] || die "usage: msol open <file>"
   open_env
   exec python3 "$HERE/msol-open.py" "$1"
 }
 
 cmd_onedrive() { # onedrive status|disconnect: the automatic-upload connection
+  [[ -z "$IN_FLATPAK" ]] || die "Automatic upload is not available in the msol Flatpak"
   open_env
   exec python3 "$HERE/msol-open.py" --onedrive "${1:-status}"
 }
@@ -401,6 +428,10 @@ cmd_ids() {
   printf '%s|%s\n' "Sign-in window" "$(window_id_for https://www.office.com/login)"
 }
 
+exec_program() { # the program of an Exec line: '"/path/x" args' -> /path/x, 'flatpak run ...' -> flatpak
+  if [[ "$1" == \"* ]]; then local t="${1#\"}"; echo "${t%%\"*}"; else echo "${1%% *}"; fi
+}
+
 write_desktop() { # write_desktop <file> <name> <comment> <exec> <icon> <wmclass> [extra line]
   cat > "$1" <<EOF
 [Desktop Entry]
@@ -409,7 +440,7 @@ Version=1.0
 Name=$2
 Comment=$3
 Exec=$4
-TryExec=$(t="${4#\"}"; echo "${t%%\"*}")
+TryExec=${TRY_EXEC:-$(exec_program "$4")}
 Icon=$5
 Terminal=false
 Categories=Office;Network;
@@ -432,22 +463,23 @@ cmd_install() {
     grep -qx -- "$id" <<<"$enabled" || continue
     wid="$(window_id_for "$url")"
     write_desktop "$MSOL_DESKTOP_DIR/$wid.desktop" "$name" "$comment (Microsoft web app)" \
-      "\"$SELF\" launch $id" "$(icon_for "$id" "$icon")" "$wid" "X-MSOL-App=$id"
+      "$RUN_CLI launch $id" "$(icon_for "$id" "$icon")" "$wid" "X-MSOL-App=$id"
     keep+="$wid.desktop "; n=$((n+1))
   done < <(read_apps)
   write_desktop "$MSOL_DESKTOP_DIR/msol-signin.desktop" "Microsoft Account (sign-in)" \
-    "Sign in once for all Microsoft web apps" "\"$HERE/msol-launcher.py\" --sign-in" \
+    "Sign in once for all Microsoft web apps" "$RUN_GUI --sign-in" \
     "$(icon_for signin system-users)" "msol-launcher"
-  write_desktop "$MSOL_DESKTOP_DIR/msol-launcher.desktop" "Microsoft 365 Launcher" \
-    "Start screen for all Microsoft web apps" "\"$HERE/msol-launcher.py\"" \
-    "$(icon_for launcher "$HERE/icons/msol.svg")" "msol-launcher"
+  # (The Flatpak has its own launcher entry, exported by Flatpak.)
+  [[ -n "$IN_FLATPAK" ]] || write_desktop "$MSOL_DESKTOP_DIR/msol-launcher.desktop" "Microsoft 365 Launcher" \
+    "Start screen for all Microsoft web apps" "$RUN_GUI" \
+    "$(icon_for launcher "$LAUNCHER_ICON")" "msol-launcher"
   # Hidden: an icon for msol's own browser windows (e.g. the Edge sign-in page).
   write_desktop "$MSOL_DESKTOP_DIR/msol-edge.desktop" "Microsoft 365 (browser window)" \
-    "Browser window of the msol Edge profile" "\"$SELF\" signin --browser" \
+    "Browser window of the msol Edge profile" "$RUN_CLI signin --browser" \
     "$(icon_for m365 applications-office)" "msol-edge" "NoDisplay=true"
   # Hidden from the menu, listed under "Open with" for Office files. Not made the
   # default: double-clicking keeps opening your usual app.
-  write_desktop "$MSOL_DESKTOP_DIR/msol-open.desktop" "Microsoft 365 for the web" \
+  [[ -n "$IN_FLATPAK" ]] || write_desktop "$MSOL_DESKTOP_DIR/msol-open.desktop" "Microsoft 365 for the web" \
     "Edit in Word, Excel or PowerPoint for the web (copies the file to OneDrive)" "\"$SELF\" open %f" \
     "$(icon_for m365 applications-office)" "msol-open" "MimeType=$OPEN_MIME_TYPES"$'\n'"NoDisplay=true"
   # Remove entries of apps you turned off, and old-style msol-<id>.desktop files.
@@ -533,6 +565,7 @@ cmd_uninstall() { # uninstall [--all] [--yes]
   echo "Removed:"; printf '  %s\n' "${removed[@]}"
   if (( all )); then
     system_edge_installed && echo "Kept $edge_cfg and $edge_cache: a system-wide Edge uses them too."
+    if [[ -n "$IN_FLATPAK" ]]; then echo "To remove msol itself, uninstall it in your software centre."; return 0; fi
     echo "msol itself is still in $HERE; delete that folder to remove it completely."
     echo "To use msol again: 'msol edge-install' (its own Edge; without it msol falls back to"
     echo "the Flatpak Edge, where app-menu links open in a full browser), then 'msol install'."
@@ -695,6 +728,7 @@ edge_update_notice() {
 # it (repository signature -> Packages index -> package SHA256) and unpacks it
 # into $MSOL_EDGE_DIR/<version>. No root, no apt repository, no system changes.
 cmd_edge_install() {
+  [[ -z "$IN_FLATPAK" ]] || die "Edge comes with the msol Flatpak; update it in your software centre (or: flatpak update $IN_FLATPAK)"
   local work; mkdir -p "${XDG_CACHE_HOME:-$HOME/.cache}"
   work="$(mktemp -d "${XDG_CACHE_HOME:-$HOME/.cache}/msol-edge.XXXXXX")"
   trap 'rm -rf "$work"' RETURN
@@ -826,7 +860,9 @@ cmd_offline() { # offline [status|outlook]
       echo "    Recent mail, calendar and contacts are then kept in msol's Edge profile"
       echo "    ($MSOL_PROFILE_DIR), and mail you write offline is sent when you're back."
       echo "    Microsoft offers this for work and school accounts. Open Outlook: msol offline outlook"
-      if od_signed_in; then
+      if [[ -n "$IN_FLATPAK" ]]; then
+        echo "  OneDrive files: sync is not available in the msol Flatpak."
+      elif od_signed_in; then
         echo "  OneDrive files: synced to $dir ($(sync_mode_text))."
         echo "    Open them in a desktop app (LibreOffice, ...) while offline."
       else
@@ -1235,6 +1271,7 @@ cmd_sync_setup() {
 }
 
 cmd_sync() {
+  [[ -z "$IN_FLATPAK" ]] || die "OneDrive sync is not available in the msol Flatpak"
   case "${1:-status}" in
     status)         cmd_sync_status ;;
     setup)          cmd_sync_setup ;;
@@ -1253,10 +1290,19 @@ cmd_sync() {
   esac
 }
 
+# Newest Edge as "version url sha256 size", for packaging/flatpak/update-edge.sh.
+cmd_edge_latest() {
+  command -v gpgv >/dev/null || die "gpgv is needed to verify the download"
+  local work; work="$(mktemp -d)"
+  edge_latest "$work" >&2
+  rm -rf "$work"
+  echo "$EDGE_VERSION $EDGE_REPO/$EDGE_FILE $EDGE_SHA $EDGE_SIZE"
+}
+
 cmd_engine() {
   echo "engine:  $MSOL_ENGINE"
   echo "setting: $MSOL_ENGINE_SETTING"
-  echo "private: $([[ -x "$PRIVATE_EDGE_BIN" ]] && echo installed || echo missing)"
+  [[ -n "$IN_FLATPAK" ]] || echo "private: $([[ -x "$PRIVATE_EDGE_BIN" ]] && echo installed || echo missing)"
   echo "binary:  ${MSOL_EDGE[*]}"
   echo "display: $MSOL_OZONE"
   if [[ "$MSOL_ENGINE" == private ]]; then
@@ -1265,6 +1311,7 @@ cmd_engine() {
     echo "update:  $(edge_newer "$latest" "$(edge_installed_version)" && echo available || echo none)"
   fi
   [[ "$MSOL_ENGINE" == private ]] && "${MSOL_EDGE[0]}" --version 2>/dev/null || true
+  [[ "$MSOL_ENGINE" == bundled ]] && "$BUNDLED_EDGE_BIN" --version 2>/dev/null || true
 }
 
 case "${1:-}" in
@@ -1275,6 +1322,7 @@ case "${1:-}" in
   edge-install) cmd_edge_install ;;
   edge-update)  shift; if [[ "${1:-}" == --check ]]; then shift; cmd_edge_check "$@"; else cmd_edge_install; fi ;;
   engine)    cmd_engine ;;
+  edge-latest) cmd_edge_latest ;;
   apparmor)  shift; cmd_apparmor "$@" ;;
   note)      shift; cmd_note "$@" ;;
   ev)        shift; ev "${1:?kind}" "${2:-}" ;;
@@ -1334,7 +1382,7 @@ Usage: msol <command>
   edge-update    install the newest Edge if there is one (keeps the previous version)
   edge-update --check  only say whether a newer Edge exists (exit 10 if so); msol also checks
                  daily at app launch and warns (turn off: MSOL_EDGE_UPDATE_CHECK=off)
-  engine         show which Edge msol uses (private or flatpak)
+  engine         show which Edge msol uses (private, bundled or flatpak)
   apparmor [status|install]  check/install the AppArmor profile Edge's sandbox needs (Ubuntu 24.04+)
   note <text>    add your own line to the event log, e.g. 'msol note closed all, reopened Word'
   log [N|-f]     show the last N events (default 60), or follow them live with -f

@@ -86,6 +86,31 @@ First time only:
    account. Edge then signs you in to Microsoft sites on its own.
 4. Close the window and open apps from the menu. They are already signed in.
 
+## SteamOS (Flatpak)
+
+In Desktop Mode, open
+[the msol install file](https://products.lemche.net/msol/flatpak/msol.flatpakref)
+and click **Install** in Discover. Then open **Microsoft 365 Launcher** from the
+application menu. No terminal is needed. (The link works once the Flatpak is
+published.)
+
+Microsoft Edge is downloaded from Microsoft as part of the install, and updates
+arrive in Discover together with msol.
+
+Not available in the Flatpak: OneDrive sync, opening local files, automatic
+upload, starting apps at login and the Teams widget.
+
+Before removing msol, choose **Uninstall…** in the launcher to clean up its menu
+entries, then remove it in Discover.
+
+### Publishing the Flatpak
+
+Publishing is off until the repository variable `PUBLISH_FLATPAK` is `true`.
+The Flatpak workflow then attaches `msol.flatpak` to the latest release and
+redeploys the site, which serves a repository signed with the APT signing key.
+It checks daily for a new Edge. GitHub pauses scheduled workflows after 60 days
+without repository activity; re-enable it under Actions if that happens.
+
 ## Working offline
 
 Microsoft's web apps need a network, and a caching proxy can't change that: their

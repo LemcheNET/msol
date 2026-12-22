@@ -22,7 +22,7 @@ jobs:
         with:
           persist-credentials: false
       - name: shellcheck
-        run: shellcheck -S warning msol packaging/apt/*.sh
+        run: shellcheck -S warning msol packaging/apt/*.sh packaging/flatpak/*.sh
       - name: ruff
         run: pipx run ruff==0.17.6 check .
       - name: Python syntax
